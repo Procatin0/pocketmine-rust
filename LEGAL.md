@@ -12,7 +12,9 @@ Este repositorio **no distribuye datos del juego Java extraídos de Mojang**.
 
 El código Rust ya **no embebe** esos JSON con `include_str!`: los lee en tiempo de ejecución desde la ruta local. Un binario compilado sin esos archivos no contiene datos de Mojang.
 
-El historial de `main` también fue reescrito para eliminar esos blobs de todos los commits. Los hashes viejos dejan de existir en el remoto; si el repositorio tuvo forks o cachés de GitHub, esas copias son independientes y hay que purgarlas aparte.
+El historial de `main` también fue reescrito para eliminar esos blobs de todos los commits. Además se borraron las ramas locales y las referencias (`refs/original`, `refs/t3`) que todavía apuntaban a árboles con datos, se expiraron los reflogs y se ejecutó `git gc --prune=now`. Hoy `git rev-list --objects --all` sólo lista los dos `README.md` de esas carpetas.
+
+Eso limpia el repositorio local y las ramas, pero **no** borra los objetos viejos que GitHub todavía sirve por SHA (ver la sección de purga). Si el repositorio tuvo forks o cachés, esas copias también son independientes.
 
 ## Cómo preparar los datos en tu máquina
 
@@ -50,7 +52,14 @@ La [EULA de Minecraft](https://www.minecraft.net/en-us/eula) permite descargar y
 
 ## Purga pendiente en GitHub
 
-El `force-push` limpió `main`, pero GitHub puede seguir sirviendo commits viejos por su SHA desde vistas cacheadas aunque ya no estén en ninguna rama. Eso no se arregla con otro `push`: hay que pedirle a GitHub Support que purgue las vistas cacheadas y las referencias de pull requests.
+El `force-push` limpió `main`, pero GitHub sigue sirviendo commits viejos por su SHA desde vistas cacheadas aunque ya no estén en ninguna rama. Verificado el 29/11/2026: los raw de estos commits todavía responden 200 con JSON de Mojang.
+
+| Commit viejo | Contenido | Raw |
+| --- | --- | --- |
+| `b80d8952db341028fcfe7e83e545445f48efb9fb` | `crates/bedrock-world/data/noise_settings_overworld.json` | 200 |
+| `6eb1060140c3a75ef7eedb9d5cc720e5a7e0799d` | `crates/java-protocol/resources/registry/777.json` | 200 |
+
+Eso no se arregla con otro `push`: hay que pedirle a GitHub Support que purgue las vistas cacheadas y las referencias de pull requests.
 
 - Portal: <https://support.github.com/contact>
 - Asunto sugerido: `Purge unreachable commits containing Mojang server.jar data`
