@@ -83,6 +83,12 @@ pub struct ActorSnapshot {
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    /// Velocity in blocks per server tick (`Entity::$motion`).
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    /// Ground contact flag (`Entity::$onGround`).
+    pub on_ground: bool,
     /// Bedrock yaw/pitch/head yaw.
     pub yaw: f64,
     pub pitch: f64,
@@ -93,6 +99,9 @@ pub struct ActorSnapshot {
     /// spawn packet can carry the matching block state. `None` for any other
     /// type.
     pub block_network_id: Option<u32>,
+    /// Item stack carried by an `ItemEntity` (`minecraft:item`), sent in Java
+    /// `entity_metadata` index `8` (`Slot`) so dropped items render visually.
+    pub item: Option<VirtualItem>,
 }
 
 /// Saved position/gamemode/health (`player.load`), Bedrock-canonical.
@@ -347,6 +356,43 @@ pub trait ServerHooks: Send + Sync {
     fn block_network_id_for_item(&self, _protocol: i32, _item_id: i32) -> Option<u32> {
         None
     }
+    /// `World::useBreakOn()` item drops for a Java break
+    /// (`STOP_DESTROY_BLOCK`): implementations spawn one `ItemEntity` per
+    /// `$block->getDrops()` entry when the breaker is in survival. The Java
+    /// bridge does not model the survival inventory, so implementations
+    /// resolve the harvest as "correct tool, no enchantments" instead of
+    /// dropping nothing from stone and ores. Returns true when drops were
+    /// rolled; the default (in-memory test hooks) drops nothing.
+    fn drop_block_loot(&self, _x: i32, _y: i32, _z: i32, _block_network_id: u32) -> bool {
+        false
+    }
+    /// Survival block break helper with held Java item info (`held_item_id`).
+    fn drop_block_loot_with_item(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_network_id: u32,
+        _protocol: i32,
+        _held_item_id: Option<i32>,
+    ) -> bool {
+        self.drop_block_loot(x, y, z, block_network_id)
+    }
+    /// Returns `false` for bedrock, barrier, end portals, liquids, and air in survival.
+    fn is_breakable_block(&self, _x: i32, _y: i32, _z: i32) -> bool {
+        true
+    }
+    /// Checks ground landing for a falling Java player: returns `(on_ground, fall_damage)`.
+    fn evaluate_landing(
+        &self,
+        _x: f64,
+        _y: f64,
+        _z: f64,
+        _fall_distance: f32,
+        _is_flying: bool,
+    ) -> (bool, f32) {
+        (false, 0.0)
+    }
     /// A Java player threw the held stack (`PlayerAction` `DROP_ITEM` /
     /// `DROP_ALL_ITEMS`, Q key). Implementations spawn the `ItemEntity` in
     /// front of the player (`Player::dropItem()`), translating the Java item
@@ -437,9 +483,184 @@ pub trait ServerHooks: Send + Sync {
     fn tags_payload(&self, _protocol: i32) -> Vec<u8> {
         Vec::new()
     }
-    /// Bedrock -> Java block edits since the last drain
+/// Bedrock -> Java block edits since the last drain
     /// (`SessionManager::poll_block_changes` / `world.take_block_changes`).
     fn drain_block_changes(&self) -> Vec<BlockChange> {
         Vec::new()
     }
+
+    // ------------------------------------------------------------------
+    // Cross-play survival, inventory & container hooks (unified backend)
+    // ------------------------------------------------------------------
+
+    /// Numeric Java item id for canonical item `name` on `protocol`.
+    fn java_item_id(&self, _protocol: i32, _name: &str) -> Option<i32> {
+        None
+    }
+
+    /// Canonical item name (`"diamond_sword"`, ...) for numeric Java item `id` on `protocol`.
+    fn java_item_name(&self, _protocol: i32, _id: i32) -> Option<String> {
+        None
+    }
+
+    /// Current authoritative survival vitals + XP snapshot for virtual player `name`.
+    fn virtual_vitals(&self, _name: &str) -> Option<VirtualVitals> {
+        None
+    }
+
+    /// Returns any dirty inventory, held-slot, or container window state changes to sync to Java.
+    fn take_virtual_inventory_sync(&self, _name: &str) -> Option<VirtualWindowSync> {
+        None
+    }
+
+    /// Selects hotbar slot `0..=8` in the authoritative virtual inventory.
+    fn select_hotbar_slot(&self, _name: &str, _slot: u8) -> bool {
+        false
+    }
+
+    /// Applies a Creative `set_creative_slot` update onto virtual player's inventory (Java slot 0..=45).
+    fn set_creative_slot_item(&self, _name: &str, _java_slot: i16, _item: Option<VirtualItem>) -> bool {
+        false
+    }
+
+    /// Executes an authoritative Java `window_click` (modes 0..=6) and marks dirty state for resync.
+    fn click_virtual_window(
+        &self,
+        _name: &str,
+        _window_id: u8,
+        _slot: i16,
+        _button: i8,
+        _mode: i32,
+    ) -> bool {
+        false
+    }
+
+    /// Closes an open virtual container window (`sb_close_window`).
+    fn close_virtual_window(&self, _name: &str, _window_id: u8) {}
+
+    /// Drops 1 or the whole held stack from the authoritative virtual inventory.
+    fn drop_virtual_held_item(
+        &self,
+        _name: &str,
+        _all: bool,
+        _x: f64,
+        _y: f64,
+        _z: f64,
+        _yaw: f32,
+        _pitch: f32,
+    ) -> bool {
+        false
+    }
+
+    /// Authoritative survival/creative block break for virtual player `name` using held tool + durability.
+    fn break_block_survival(&self, _name: &str, _x: i32, _y: i32, _z: i32) -> bool {
+        false
+    }
+
+    /// Authoritative survival/creative block placement using held item + decrementing survival count.
+    fn place_block_survival(
+        &self,
+        _name: &str,
+        _x: i32,
+        _y: i32,
+        _z: i32,
+        _face: i32,
+        _yaw: f32,
+    ) -> bool {
+        false
+    }
+
+    /// Toggles doors/buttons/levers/gates or opens an interactive container (`chest`/`furnace`/`crafting_table`/`anvil`...).
+    fn interact_or_open_block(&self, _name: &str, _x: i32, _y: i32, _z: i32) -> bool {
+        false
+    }
+
+    /// Uses the held item (food consumption, bow shooting, snowball/egg/pearl throw).
+    fn use_held_item(&self, _name: &str, _hand: i32) -> bool {
+        false
+    }
+
+    /// Attacks another player or world actor resolved by Java entity id.
+    fn attack_java_entity(&self, _attacker_name: &str, _target_java_id: i32) -> bool {
+        false
+    }
+
+    /// Applies fall damage computed from virtual player landing physics.
+    fn apply_virtual_fall_damage(&self, _name: &str, _fall_distance: f32, _damage: f32) {}
+
+    /// Resets virtual player health/food/saturation/fire after `client_command` respawn.
+    fn respawn_virtual_player(&self, _name: &str) -> Option<(f64, f64, f64)> {
+        None
+    }
+
+    /// Drains queued pickup animations (`(actor_runtime_id, item_count)`) for `collect`.
+    fn take_virtual_pickups(&self, _name: &str) -> Vec<(u64, i32)> {
+        Vec::new()
+    }
+
+    /// Drains queued titles/subtitles/action-bar messages for virtual player `name`.
+    fn take_virtual_titles(&self, _name: &str) -> Vec<VirtualTitle> {
+        Vec::new()
+    }
+}
+
+/// Canonical item entry shared across Bedrock `server-core` and `java-bridge`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualItem {
+    pub name: String,
+    pub count: i32,
+    pub meta: i32,
+}
+
+/// Authoritative survival vitals and experience state for a virtual player.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualVitals {
+    pub health: f32,
+    pub max_health: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub xp_level: i32,
+    pub xp_progress: f32,
+    pub xp_total: i32,
+    pub is_dead: bool,
+    pub gamemode: i32,
+    pub hurt_ticks: i32,
+    pub air: i16,
+}
+
+/// Open container UI state sent via `open_window` + `window_items` + `craft_progress_bar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualWindowState {
+    pub window_id: u8,
+    /// True only on the first sync after opening so Java sends `open_window` once.
+    pub open_screen: bool,
+    pub kind: String,
+    pub title: String,
+    pub slots: Vec<Option<VirtualItem>>,
+    pub properties: Vec<(i16, i16)>,
+}
+
+/// Delta/snapshot returned once per tick when inventory or container state changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualWindowSync {
+    pub state_id: i32,
+    pub held_slot: u8,
+    pub player_inv_dirty: bool,
+    pub player_slots: Vec<Option<VirtualItem>>,
+    pub carried: Option<VirtualItem>,
+    pub open: Option<VirtualWindowState>,
+    pub closed_window_id: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualTitleKind {
+    Title,
+    Subtitle,
+    ActionBar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualTitle {
+    pub kind: VirtualTitleKind,
+    pub text: String,
 }

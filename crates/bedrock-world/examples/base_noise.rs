@@ -3,7 +3,7 @@
 use bedrock_world::generator::java_blended_noise::BlendedNoise;
 
 fn main() {
-    let noise = BlendedNoise::base_3d_noise();
+    let noise = BlendedNoise::base_3d_noise(0);
     let mut values = Vec::new();
     for x in (-64..64).step_by(8) {
         for z in (-64..64).step_by(8) {

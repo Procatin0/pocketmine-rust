@@ -136,6 +136,42 @@ impl Event for AnvilDamageEvent {
         }
         apply_cancelled(&mut self.cancelled, value);
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(9);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("world", |w| w.write_str(&self.world));
+        w.write_map_entry("x", |w| w.write_i32(self.x));
+        w.write_map_entry("y", |w| w.write_i32(self.y));
+        w.write_map_entry("z", |w| w.write_i32(self.z));
+        w.write_map_entry("old_damage", |w| w.write_u32(self.old_damage as u32));
+        w.write_map_entry("new_damage", |w| w.write_u32(self.new_damage as u32));
+        w.write_map_entry("broken", |w| w.write_bool(self.broken));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "world" => crate::events::apply_wire_string(&mut self.world, r),
+            "x" => crate::events::apply_wire_i32(&mut self.x, r),
+            "y" => crate::events::apply_wire_i32(&mut self.y, r),
+            "z" => crate::events::apply_wire_i32(&mut self.z, r),
+            "old_damage" => crate::events::apply_wire_u8(&mut self.old_damage, r),
+            "new_damage" => crate::events::apply_wire_u8(&mut self.new_damage, r),
+            "broken" => crate::events::apply_wire_bool(&mut self.broken, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// Fired when a player breaks a block. Cancellable.
@@ -208,6 +244,65 @@ impl Event for BlockBreakEvent {
         apply_u32(&mut self.block_id, value, "block_id");
         apply_cancelled(&mut self.cancelled, value);
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        encode_player_block_wire(&self.player, &self.world, self.x, self.y, self.z, self.block_id, self.cancelled, w)
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        apply_player_block_wire(&mut self.player, &mut self.world, &mut self.x, &mut self.y, &mut self.z, &mut self.block_id, &mut self.cancelled, reader)
+    }
+}
+
+fn encode_player_block_wire(
+    player: &PlayerContext,
+    world: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_id: u32,
+    cancelled: bool,
+    w: &mut crate::runtime::wire::IgWriter<'_>,
+) -> Result<(), crate::error::PluginError> {
+    w.write_array_header(7);
+    w.write_str("player");
+    player.encode_wire(w)?;
+    w.write_map_entry("world", |w| w.write_str(world));
+    w.write_map_entry("x", |w| w.write_i32(x));
+    w.write_map_entry("y", |w| w.write_i32(y));
+    w.write_map_entry("z", |w| w.write_i32(z));
+    w.write_map_entry("block_id", |w| w.write_u32(block_id));
+    w.write_map_entry("cancelled", |w| w.write_bool(cancelled));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_player_block_wire(
+    player: &mut PlayerContext,
+    world: &mut String,
+    x: &mut i32,
+    y: &mut i32,
+    z: &mut i32,
+    block_id: &mut u32,
+    cancelled: &mut bool,
+    reader: &mut crate::runtime::wire::IgReader<'_>,
+) -> Result<(), crate::error::PluginError> {
+    crate::events::apply_wire_map(reader, |key, r| match key {
+        "player" => crate::events::apply_wire_player(player, r),
+        "world" => crate::events::apply_wire_string(world, r),
+        "x" => crate::events::apply_wire_i32(x, r),
+        "y" => crate::events::apply_wire_i32(y, r),
+        "z" => crate::events::apply_wire_i32(z, r),
+        "block_id" => crate::events::apply_wire_u32(block_id, r),
+        "cancelled" => crate::events::apply_wire_bool(cancelled, r),
+        _ => r.skip_value().map_err(Into::into),
+    })
 }
 
 /// Fired when a player places a block. Cancellable.
@@ -279,6 +374,20 @@ impl Event for BlockPlaceEvent {
         apply_i32(&mut self.z, value, "z");
         apply_u32(&mut self.block_id, value, "block_id");
         apply_cancelled(&mut self.cancelled, value);
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        encode_player_block_wire(&self.player, &self.world, self.x, self.y, self.z, self.block_id, self.cancelled, w)
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        apply_player_block_wire(&mut self.player, &mut self.world, &mut self.x, &mut self.y, &mut self.z, &mut self.block_id, &mut self.cancelled, reader)
     }
 }
 
@@ -366,6 +475,39 @@ impl Event for BlockSpreadEvent {
         apply_u32(&mut self.new_id, value, "new_id");
         apply_cancelled(&mut self.cancelled, value);
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(8);
+        w.write_map_entry("world", |w| w.write_str(&self.world));
+        w.write_map_entry("x", |w| w.write_i32(self.x));
+        w.write_map_entry("y", |w| w.write_i32(self.y));
+        w.write_map_entry("z", |w| w.write_i32(self.z));
+        w.write_map_entry("block_id", |w| w.write_u32(self.block_id));
+        w.write_map_entry("source_id", |w| w.write_u32(self.source_id));
+        w.write_map_entry("new_id", |w| w.write_u32(self.new_id));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "world" => crate::events::apply_wire_string(&mut self.world, r),
+            "x" => crate::events::apply_wire_i32(&mut self.x, r),
+            "y" => crate::events::apply_wire_i32(&mut self.y, r),
+            "z" => crate::events::apply_wire_i32(&mut self.z, r),
+            "block_id" => crate::events::apply_wire_u32(&mut self.block_id, r),
+            "source_id" => crate::events::apply_wire_u32(&mut self.source_id, r),
+            "new_id" => crate::events::apply_wire_u32(&mut self.new_id, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// `BlockFormEvent`: a new block formed, e.g. lava hardening into cobblestone or
@@ -446,6 +588,39 @@ impl Event for BlockFormEvent {
         apply_u32(&mut self.causing_id, value, "causing_id");
         apply_u32(&mut self.new_id, value, "new_id");
         apply_cancelled(&mut self.cancelled, value);
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(8);
+        w.write_map_entry("world", |w| w.write_str(&self.world));
+        w.write_map_entry("x", |w| w.write_i32(self.x));
+        w.write_map_entry("y", |w| w.write_i32(self.y));
+        w.write_map_entry("z", |w| w.write_i32(self.z));
+        w.write_map_entry("block_id", |w| w.write_u32(self.block_id));
+        w.write_map_entry("causing_id", |w| w.write_u32(self.causing_id));
+        w.write_map_entry("new_id", |w| w.write_u32(self.new_id));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "world" => crate::events::apply_wire_string(&mut self.world, r),
+            "x" => crate::events::apply_wire_i32(&mut self.x, r),
+            "y" => crate::events::apply_wire_i32(&mut self.y, r),
+            "z" => crate::events::apply_wire_i32(&mut self.z, r),
+            "block_id" => crate::events::apply_wire_u32(&mut self.block_id, r),
+            "causing_id" => crate::events::apply_wire_u32(&mut self.causing_id, r),
+            "new_id" => crate::events::apply_wire_u32(&mut self.new_id, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 
@@ -535,5 +710,49 @@ impl Event for PlayerInteractEvent {
         }
 
         apply_cancelled(&mut self.cancelled, value);
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(7);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("world", |w| w.write_str(&self.world));
+        w.write_map_entry("x", |w| w.write_i32(self.x));
+        w.write_map_entry("y", |w| w.write_i32(self.y));
+        w.write_map_entry("z", |w| w.write_i32(self.z));
+        w.write_map_entry("action", |w| w.write_i32(self.action));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "world" => crate::events::apply_wire_string(&mut self.world, r),
+            "x" => crate::events::apply_wire_i32(&mut self.x, r),
+            "y" => crate::events::apply_wire_i32(&mut self.y, r),
+            "z" => crate::events::apply_wire_i32(&mut self.z, r),
+            "action" => {
+                let val = r.read_value()?;
+                if let Some(number) = val.as_i64() {
+                    self.action = number as i32;
+                } else if let Some(name) = val.as_str() {
+                    self.action = match name.to_ascii_lowercase().as_str() {
+                        "left" | "left_click" => Self::ACTION_LEFT_CLICK,
+                        "right" | "right_click" => Self::ACTION_RIGHT_CLICK,
+                        other => other.parse().unwrap_or(self.action),
+                    };
+                }
+                Ok(())
+            }
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }

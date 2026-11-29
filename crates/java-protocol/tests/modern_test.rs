@@ -107,7 +107,14 @@ fn parse_text_component(payload: &[u8]) -> String {
 #[test]
 fn update_time_ids_and_payloads() {
     // minecraft-data packet_update_time ids + JavaClient::sendTime shapes.
-    for (proto, expected_id) in [(769, 107), (770, 106), (773, 111), (774, 111), (775, 113)] {
+    for (proto, expected_id) in [
+        (769, 107),
+        (770, 106),
+        (773, 111),
+        (774, 111),
+        (775, 113),
+        (777, 115),
+    ] {
         let profile = ModernProfile::for_protocol(proto).unwrap();
         assert_eq!(profile.id("update_time"), expected_id);
         if proto >= 775 {
@@ -137,7 +144,7 @@ fn update_time_ids_and_payloads() {
 
 #[test]
 fn registry_entries_roundtrip_through_skip_nbt() {
-    for proto in [769, 770, 773, 774, 775] {
+    for proto in [769, 770, 773, 774, 775, 777] {
         let profile = ModernProfile::for_protocol(proto).unwrap();
         let regs = profile.registry_payloads().unwrap();
         assert!(!regs.is_empty());
@@ -158,11 +165,12 @@ fn registry_entries_roundtrip_through_skip_nbt() {
 
 #[test]
 fn brand_and_tags_wire_shapes() {
-    for proto in [769, 770, 773, 774, 775] {
+    for proto in [769, 770, 773, 774, 775, 777] {
         let profile = ModernProfile::for_protocol(proto).unwrap();
+        let expected_tags = if proto >= 777 { 14 } else { 13 };
         assert_eq!(profile.id("config_brand"), 1);
-        assert_eq!(profile.id("update_tags"), 13);
-        assert_eq!(profile.id("tags"), 13);
+        assert_eq!(profile.id("update_tags"), expected_tags);
+        assert_eq!(profile.id("tags"), expected_tags);
         let brand = profile.brand_payload();
         let mut offset = 0;
         assert_eq!(
@@ -206,8 +214,10 @@ fn text_component_parse_like_php() {
 fn lp_vec3_zero_and_positioned_vectors() {
     assert_eq!(p::lp_vec3(0.0, 0.0, 0.0), vec![0x00]);
     // spawn_entity velocity header for 773+ is exactly lpVec3(0,0,0).
-    let profile = ModernProfile::for_protocol(775).unwrap();
+    let profile = ModernProfile::for_protocol(777).unwrap();
     assert!(profile.spawn_velocity_is_lp_vec3());
+    let p775 = ModernProfile::for_protocol(775).unwrap();
+    assert!(p775.spawn_velocity_is_lp_vec3());
     let legacy = ModernProfile::for_protocol(769).unwrap();
     assert!(!legacy.spawn_velocity_is_lp_vec3());
 }

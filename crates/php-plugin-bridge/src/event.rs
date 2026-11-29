@@ -39,6 +39,26 @@ pub trait Event: Send + Sync {
     /// Implementations must only update fields present in `value`, so partial
     /// payloads and older PHP runtimes keep working.
     fn apply_json(&mut self, _value: &serde_json::Value) {}
+
+    /// Directly encodes this event into an `igbinary` stream without building a
+    /// `serde_json::Value` DOM.
+    fn encode_wire(
+        &self,
+        encoder: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), PluginError> {
+        encoder.write_serde(&self.to_json())
+    }
+
+    /// Directly hydrates mutations from a binary `igbinary` stream without
+    /// building a `serde_json::Value` DOM.
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), PluginError> {
+        let value = reader.read_value()?;
+        self.apply_json(&value);
+        Ok(())
+    }
 }
 
 pub type EventCallback =

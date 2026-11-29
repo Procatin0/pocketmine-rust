@@ -1,30 +1,18 @@
-# Datos de generación de mundo (Java 1.21.5)
+# Datos de Generación de Mundo Vanilla
 
-Copias de los ficheros de datos de vanilla que describen la forma del terreno.
-Son **datos del juego** (parámetros de ruido, splines y el grafo de funciones de
-densidad), no código: la implementación que los consume está en
-`src/generator/`.
+Esta carpeta **NO** contiene archivos propietarios de Minecraft en el repositorio Git para cumplir con el EULA y los derechos de autor de Mojang / Microsoft.
 
-Origen: <https://github.com/misode/mcmeta>, rama `1.21.5-data`, rutas
-`data/minecraft/worldgen/{noise,noise_settings,density_function}`.
+## Descarga y Preparación Local
 
-## Contenido
+Para obtener y compilar los datos oficiales de generación de mundo en su máquina local:
 
-| Ruta | Qué es |
-|---|---|
-| `noise_settings_overworld.json` | Ajustes completos del Overworld: `noise_router` (qué función de densidad alimenta cada salida: `continents`, `erosion`, `ridges`, `depth`, `final_density`, ...), `sea_level`, acuíferos y reglas de superficie. |
-| `density_function/overworld/*.json` | Grafo de funciones de densidad: `base_3d_noise`, `offset`, `factor`, `jaggedness`, `depth`, `continents`, `erosion`, `ridges`, `ridges_folded` y `sloped_cheese` (la densidad final del terreno). Las splines de continentes/erosión van **inline** dentro de `offset.json`, `factor.json` y `jaggedness.json`. |
-| `density_function/overworld/caves/*.json` | Carvadores de cuevas: `spaghetti_2d`, `noodle`, `entrances`, `pillars`. |
-| `noise/*.json` | Parámetros de cada ruido con nombre: `firstOctave` y `amplitudes` (p. ej. `continentalness`, `jagged`, `surface`, `cave_cheese`). |
+```bash
+cargo run --bin fetch-vanilla-data
+```
 
-## Cómo se usan
-
-1. `noise/<nombre>.json` da la configuración de octavas de cada ruido; la sal se
-   deriva de `md5("minecraft:<nombre>")`, igual que en el muestreador de clima
-   ya portado (`java_biomes.rs`).
-2. `density_function/...` es un árbol de operaciones: `add`, `mul`, `min`, `max`,
-   `abs`, `sub`, `clamp`, `y_clamped_grad`, `noise`, `spline`, `quarter_negative`,
-   `half_negative`, `old_blended_noise`, `interpolated`.
-3. El objetivo de la fase 2 es evaluar `final_density` por columna y comparar la
-   altura de superficie resultante con el `heightmap` que el BDS escribe en el
-   registro `Data3D` (ver `docs/bds-biome-parity.md`).
+Esta herramienta oficial del proyecto:
+1. Consulta la API pública de versiones de Mojang (`piston-meta.mojang.com`).
+2. Descarga el `server.jar` oficial de Minecraft para la versión seleccionada (1.21.4).
+3. Verifica el checksum SHA-1 oficial de Mojang.
+4. Extrae los archivos de `worldgen` a `.vanilla_data/` localmente.
+5. Genera el código Rust nativo optimizado para el motor de generación sin redistribuir propiedad intelectual en Git.

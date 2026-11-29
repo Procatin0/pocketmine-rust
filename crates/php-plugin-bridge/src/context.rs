@@ -461,6 +461,234 @@ impl PlayerContext {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
+    /// Directly encodes all 33 fields into the binary IPC stream without JSON DOM allocation.
+    pub fn encode_wire(
+        &self,
+        writer: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        writer.write_serde(self)
+    }
+
+    /// Encodes the 12-field subset expected by `PlayerMoveEvent` without JSON DOM allocation.
+    pub fn encode_move_subset_wire(&self, writer: &mut crate::runtime::wire::IgWriter<'_>) {
+        writer.write_array_header(12);
+        writer.write_map_entry("name", |w| w.write_str(&self.name));
+        writer.write_map_entry("display_name", |w| w.write_str(&self.display_name));
+        writer.write_map_entry("x", |w| w.write_f64(self.x));
+        writer.write_map_entry("y", |w| w.write_f64(self.y));
+        writer.write_map_entry("z", |w| w.write_f64(self.z));
+        writer.write_map_entry("yaw", |w| w.write_f64(self.yaw));
+        writer.write_map_entry("pitch", |w| w.write_f64(self.pitch));
+        writer.write_map_entry("world", |w| w.write_str(&self.world));
+        writer.write_map_entry("gamemode", |w| w.write_u32(self.gamemode));
+        writer.write_map_entry("health", |w| w.write_f32(self.health));
+        writer.write_map_entry("max_health", |w| w.write_f32(self.max_health));
+        writer.write_map_entry("is_op", |w| w.write_bool(self.is_op));
+    }
+
+    /// Directly hydrates a player snapshot from binary IPC bytes without
+    /// replacing omitted Rust-only fields or failing on PHP's split
+    /// `address`/`port` representation.
+    pub fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        let Some(count) = reader.read_map_len()? else {
+            return Ok(());
+        };
+        let mut raw_addr: Option<String> = None;
+        let mut raw_port: Option<u16> = None;
+        for _ in 0..count {
+            let key = reader.read_cow_str()?;
+            match key.as_ref() {
+                "name" => {
+                    if let Some(v) = reader.read_opt_string()? {
+                        self.name = v;
+                    }
+                }
+                "display_name" | "displayName" => {
+                    if let Some(v) = reader.read_opt_string()? {
+                        self.display_name = v;
+                    }
+                }
+                "address" => {
+                    raw_addr = reader.read_opt_string()?;
+                }
+                "port" => {
+                    if let Some(p) = reader.read_u32_lossy()? {
+                        raw_port = u16::try_from(p).ok();
+                    }
+                }
+                "runtime_id" | "runtimeId" => {
+                    if let Some(v) = reader.read_u64_lossy()? {
+                        self.runtime_id = v;
+                    }
+                }
+                "unique_id" | "uniqueId" => {
+                    if let Some(v) = reader.read_i64_lossy()? {
+                        self.unique_id = v;
+                    }
+                }
+                "ping" => {
+                    if let Some(v) = reader.read_u32_lossy()? {
+                        self.ping = v;
+                    }
+                }
+                "gamemode" => {
+                    if let Some(v) = reader.read_u32_lossy()? {
+                        self.gamemode = v;
+                    }
+                }
+                "x" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.x = v;
+                    }
+                }
+                "y" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.y = v;
+                    }
+                }
+                "z" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.z = v;
+                    }
+                }
+                "yaw" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.yaw = v;
+                    }
+                }
+                "pitch" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.pitch = v;
+                    }
+                }
+                "head_yaw" | "headYaw" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.head_yaw = v;
+                    }
+                }
+                "world" => {
+                    if let Some(v) = reader.read_opt_string()? {
+                        self.world = v;
+                    }
+                }
+                "health" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.health = v as f32;
+                    }
+                }
+                "max_health" | "maxHealth" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.max_health = v as f32;
+                    }
+                }
+                "is_op" | "isOp" => {
+                    if let Some(v) = reader.read_bool_opt()? {
+                        self.is_op = v;
+                    }
+                }
+                "is_virtual" => {
+                    if let Some(v) = reader.read_bool_opt()? {
+                        self.is_virtual = v;
+                    }
+                }
+                "xuid" => {
+                    if let Some(v) = reader.read_opt_string()? {
+                        self.xuid = v;
+                    }
+                }
+                "first_played" | "firstPlayed" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.first_played = v;
+                    }
+                }
+                "last_played" | "lastPlayed" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.last_played = v;
+                    }
+                }
+                "food" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.food = v as f32;
+                    }
+                }
+                "saturation" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.saturation = v as f32;
+                    }
+                }
+                "xp" => {
+                    if let Some(v) = reader.read_f64_opt()? {
+                        self.xp = v as f32;
+                    }
+                }
+                "xp_level" | "xpLevel" => {
+                    if let Some(v) = reader.read_i32_lossy()? {
+                        self.xp_level = v;
+                    }
+                }
+                "air" => {
+                    if let Some(v) = reader.read_i32_lossy()? {
+                        self.air = v as i16;
+                    }
+                }
+                "is_flying" | "flying" => {
+                    if let Some(v) = reader.read_bool_opt()? {
+                        self.is_flying = v;
+                    }
+                }
+                "spawn_point" => {
+                    if reader.is_next_null()? {
+                        self.spawn_point = None;
+                    } else if let Some((sx, sy, sz)) = crate::events::read_wire_position(reader)? {
+                        self.spawn_point = Some([sx, sy, sz]);
+                    }
+                }
+                "is_sneaking" | "sneaking" => {
+                    if let Some(v) = reader.read_bool_opt()? {
+                        self.is_sneaking = v;
+                    }
+                }
+                "is_sprinting" | "sprinting" => {
+                    if let Some(v) = reader.read_bool_opt()? {
+                        self.is_sprinting = v;
+                    }
+                }
+                "is_swimming" | "swimming" => {
+                    if let Some(v) = reader.read_bool_opt()? {
+                        self.is_swimming = v;
+                    }
+                }
+                "is_gliding" | "gliding" => {
+                    if let Some(v) = reader.read_bool_opt()? {
+                        self.is_gliding = v;
+                    }
+                }
+                _ => {
+                    reader.skip_value()?;
+                }
+            }
+        }
+        if let Some(addr_str) = raw_addr {
+            if let Ok(sock) = addr_str.parse::<SocketAddr>() {
+                self.address = sock;
+            } else if let Ok(ip) = addr_str.parse::<std::net::IpAddr>() {
+                let port = if self.address.port() == 0 {
+                    raw_port.unwrap_or(19132)
+                } else {
+                    self.address.port()
+                };
+                self.address = SocketAddr::new(ip, port);
+            }
+        }
+        if self.display_name.is_empty() {
+            self.display_name = self.name.clone();
+        }
+        Ok(())
+    }
+
     /// Hydrate a player snapshot returned by PHP.
     ///
     /// Returns `None` when `value` is not an object (or contains invalid

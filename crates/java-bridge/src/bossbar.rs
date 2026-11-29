@@ -51,7 +51,7 @@ pub fn boss_bar_packet_id(protocol: i32) -> Option<i32> {
     match protocol {
         340 => Some(S2C_BOSS_BAR_LEGACY),
         769 => Some(S2C_BOSS_BAR_769),
-        770 | 773 | 774 | 775 => Some(S2C_BOSS_BAR_770_PLUS),
+        770 | 773 | 774 | 775 | 777 => Some(S2C_BOSS_BAR_770_PLUS),
         _ => None,
     }
 }
@@ -182,6 +182,7 @@ mod tests {
         assert_eq!(boss_bar_packet_id(340), Some(0x0C));
         assert_eq!(boss_bar_packet_id(769), Some(0x0A));
         assert_eq!(boss_bar_packet_id(775), Some(0x09));
+        assert_eq!(boss_bar_packet_id(777), Some(0x09));
         assert_eq!(boss_bar_packet_id(1), None);
     }
 
@@ -196,7 +197,7 @@ mod tests {
         assert_eq!(add[16], 0x00);
         assert_eq!(&add[18..20], b"Hi");
         // Modern title is NBT, not a plain string.
-        let modern = add_payload(&uuid, 775, "Hi", 0.5, COLOR_RED, 0, 0);
+        let modern = add_payload(&uuid, 777, "Hi", 0.5, COLOR_RED, 0, 0);
         assert_eq!(modern[17], 10);
         assert!(add_frame(&uuid, 999, "Hi", 1.0, 0, 0, 0).is_none());
     }

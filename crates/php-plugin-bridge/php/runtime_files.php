@@ -87,6 +87,19 @@ return [
     // After `event.php`/`player.php`: extends `Event` and uses `EventData`.
     'PlayerDataSaveEvent.php',
     'plugin.php',
+    // Módulos del port de paridad PM5 (fase 22).
+    'network_compat.php',
+    'event_compat.php',
+    'data_compat.php',
+    'world_compat.php',
+    'world_sound_compat.php',
+    'entity_compat.php',
+    'command_compat.php',
+    'misc_compat.php',
+    'infra_compat.php',
+    'inventory_compat.php',
+    'services_compat.php',
+    'network_mcpe_compat.php',
     'autoload.php',
     'ipc.php',
 ];

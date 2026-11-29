@@ -27,6 +27,12 @@ pub const S2C_LOGIN_DISCONNECT: i32 = 0x00;
 pub const S2C_LOGIN_SUCCESS: i32 = 0x02;
 
 // --- play, server -> client (legacy 340) --------------------------------
+pub const S2C_CLOSE_WINDOW: i32 = 0x12;
+pub const S2C_OPEN_WINDOW: i32 = 0x13;
+pub const S2C_WINDOW_ITEMS: i32 = 0x14;
+pub const S2C_CRAFT_PROGRESS_BAR: i32 = 0x15;
+pub const S2C_SET_SLOT: i32 = 0x16;
+pub const S2C_ENTITY_STATUS: i32 = 0x1B;
 pub const S2C_BLOCK_CHANGE: i32 = 0x0B;
 pub const S2C_CHAT: i32 = 0x0F;
 pub const S2C_KICK: i32 = 0x1A;
@@ -38,9 +44,14 @@ pub const S2C_JOIN_GAME: i32 = 0x23;
 pub const S2C_ABILITIES: i32 = 0x2C;
 pub const S2C_PLAYER_INFO: i32 = 0x2E;
 pub const S2C_POSITION: i32 = 0x2F;
+pub const S2C_ENTITY_VELOCITY: i32 = 0x3E;
+pub const S2C_SET_EXPERIENCE: i32 = 0x40;
 pub const S2C_UPDATE_HEALTH: i32 = 0x41;
 pub const S2C_SPAWN_POSITION: i32 = 0x46;
 pub const S2C_UPDATE_TIME: i32 = 0x47;
+pub const S2C_TITLE: i32 = 0x48;
+pub const S2C_SOUND_EFFECT: i32 = 0x49;
+pub const S2C_COLLECT: i32 = 0x4B;
 pub const S2C_SCOREBOARD_OBJECTIVE: i32 = 0x42;
 pub const S2C_SCOREBOARD_SCORE: i32 = 0x45;
 pub const S2C_SCOREBOARD_DISPLAY_OBJECTIVE: i32 = 0x3B;
@@ -63,18 +74,23 @@ pub const C2S_TELEPORT_CONFIRM: i32 = 0x00;
 pub const C2S_CHAT: i32 = 0x02;
 pub const C2S_CLIENT_COMMAND: i32 = 0x03;
 pub const C2S_SETTINGS: i32 = 0x04;
+pub const C2S_WINDOW_CLICK: i32 = 0x07;
+pub const C2S_CLOSE_WINDOW: i32 = 0x08;
+pub const C2S_USE_ENTITY: i32 = 0x0A;
 pub const C2S_KEEP_ALIVE: i32 = 0x0B;
 pub const C2S_FLYING: i32 = 0x0C;
 pub const C2S_POSITION: i32 = 0x0D;
 pub const C2S_POSITION_LOOK: i32 = 0x0E;
 pub const C2S_LOOK: i32 = 0x0F;
 pub const C2S_BLOCK_DIG: i32 = 0x14;
+pub const C2S_HELD_ITEM_SLOT: i32 = 0x1A;
 /// Legacy 1.12.2 `entity_action` (serverbound): entityId + actionId +
 /// jumpBoost as varints; actions 0=start_sneaking, 1=stop_sneaking,
 /// 3=start_sprinting, 4=stop_sprinting (same numbering as modern 769/770).
 pub const C2S_ENTITY_ACTION: i32 = 0x1B;
 pub const C2S_ARM_ANIMATION: i32 = 0x1D;
 pub const C2S_BLOCK_PLACE: i32 = 0x1F;
+pub const C2S_USE_ITEM: i32 = 0x20;
 
 /// `entity_metadata` flags byte (index 0, type `byte`): vanilla Java
 /// `Entity` flags — bit 1 sneaking (`0x02`), bit 3 sprinting (`0x08`).
@@ -450,6 +466,16 @@ impl<'a> Reader<'a> {
         Some(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
+    pub fn read_i8(&mut self) -> Option<i8> {
+        let b = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(b as i8)
+    }
+
+    pub fn read_i16(&mut self) -> Option<i16> {
+        Some(self.read_u16()? as i16)
+    }
+
     pub fn read_i64(&mut self) -> Option<i64> {
         let bytes = self.data.get(self.pos..self.pos + 8)?;
         self.pos += 8;
@@ -534,6 +560,202 @@ pub fn try_split_frame(buf: &[u8]) -> Option<(i32, Vec<u8>, usize)> {
     let id = br.read_varint()?;
     let payload = body[br.pos..].to_vec();
     Some((id, payload, end))
+}
+
+// ---------------------------------------------------------------------------
+// Slots, containers & survival payloads (modern 769..777 + legacy 340)
+// ---------------------------------------------------------------------------
+
+/// Modern `Slot` (`769..777`): `varint(count)`, and when `count > 0`, `varint(item_id)`
+/// + empty added/removed data component counts (`0`, `0`).
+pub fn write_slot_modern(out: &mut Vec<u8>, item: Option<(i32, i32)>) {
+    match item {
+        Some((item_id, count)) if item_id > 0 && count > 0 => {
+            write_varint(out, count);
+            write_varint(out, item_id);
+            write_varint(out, 0);
+            write_varint(out, 0);
+        }
+        _ => write_varint(out, 0),
+    }
+}
+
+/// Legacy `1.12.2` (`340`) `Slot`: `i16(-1)` when empty, else `i16(id)`, `i8(count)`,
+/// `i16(damage)`, `u8(0)` (empty NBT).
+pub fn write_slot_legacy(out: &mut Vec<u8>, item: Option<(i32, i32, i32)>) {
+    match item {
+        Some((item_id, count, damage)) if item_id > 0 && count > 0 => {
+            write_short(out, item_id);
+            out.push(count.clamp(1, 127) as u8);
+            write_short(out, damage);
+            out.push(0x00);
+        }
+        _ => write_short(out, -1),
+    }
+}
+
+pub fn window_items_modern(
+    window_id: i32,
+    state_id: i32,
+    slots: &[Option<(i32, i32)>],
+    carried: Option<(i32, i32)>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + slots.len() * 4);
+    write_varint(&mut out, window_id);
+    write_varint(&mut out, state_id);
+    write_varint(&mut out, slots.len() as i32);
+    for slot in slots {
+        write_slot_modern(&mut out, *slot);
+    }
+    write_slot_modern(&mut out, carried);
+    out
+}
+
+pub fn window_items_legacy(window_id: i32, slots: &[Option<(i32, i32, i32)>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + slots.len() * 4);
+    out.push(window_id as u8);
+    write_short(&mut out, slots.len() as i32);
+    for slot in slots {
+        write_slot_legacy(&mut out, *slot);
+    }
+    out
+}
+
+pub fn set_slot_modern(
+    window_id: i32,
+    state_id: i32,
+    slot: i16,
+    item: Option<(i32, i32)>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    write_varint(&mut out, window_id);
+    write_varint(&mut out, state_id);
+    write_short(&mut out, i32::from(slot));
+    write_slot_modern(&mut out, item);
+    out
+}
+
+pub fn set_slot_legacy(window_id: i32, slot: i16, item: Option<(i32, i32, i32)>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.push(window_id as u8);
+    write_short(&mut out, i32::from(slot));
+    write_slot_legacy(&mut out, item);
+    out
+}
+
+pub fn open_window_modern(window_id: i32, menu_type: i32, title: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + title.len());
+    write_varint(&mut out, window_id);
+    write_varint(&mut out, menu_type);
+    out.extend_from_slice(&nbt_text(title));
+    out
+}
+
+pub fn open_window_legacy_spec(kind: &str) -> (&'static str, u8) {
+    match kind {
+        "chest" | "trapped_chest" | "barrel" | "ender_chest" => ("minecraft:chest", 27),
+        "double_chest" => ("minecraft:chest", 54),
+        "dispenser" => ("minecraft:dispenser", 9),
+        "dropper" => ("minecraft:dropper", 9),
+        "hopper" => ("minecraft:hopper", 5),
+        "furnace" | "lit_furnace" | "blast_furnace" | "lit_blast_furnace" | "smoker"
+        | "lit_smoker" => ("minecraft:furnace", 3),
+        "crafting_table" => ("minecraft:crafting_table", 0),
+        "anvil" => ("minecraft:anvil", 0),
+        "enchanting_table" => ("minecraft:enchanting_table", 0),
+        "brewing_stand" => ("minecraft:brewing_stand", 5),
+        "shulker_box" | "undyed_shulker_box" => ("minecraft:shulker_box", 27),
+        _ => ("minecraft:container", 27),
+    }
+}
+
+pub fn open_window_legacy(window_id: u8, kind: &str, title: &str) -> Vec<u8> {
+    let (legacy_type, slot_count) = open_window_legacy_spec(kind);
+    let mut out = Vec::with_capacity(32 + title.len());
+    out.push(window_id);
+    write_string(&mut out, legacy_type);
+    write_string(&mut out, &chat_json(title));
+    out.push(slot_count);
+    out
+}
+
+pub fn craft_progress_bar_payload(window_id: u8, property: i16, value: i16, modern: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    if modern {
+        write_varint(&mut out, i32::from(window_id));
+    } else {
+        out.push(window_id);
+    }
+    write_short(&mut out, i32::from(property));
+    write_short(&mut out, i32::from(value));
+    out
+}
+
+pub fn close_window_payload(window_id: u8, modern: bool) -> Vec<u8> {
+    if modern {
+        varint(i32::from(window_id))
+    } else {
+        vec![window_id]
+    }
+}
+
+pub fn experience_payload(bar: f32, level: i32, total: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14);
+    write_float(&mut out, bar.clamp(0.0, 1.0));
+    write_varint(&mut out, level.max(0));
+    write_varint(&mut out, total.max(0));
+    out
+}
+
+pub fn update_health_payload(health: f32, food: i32, saturation: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    write_float(&mut out, health.max(0.0));
+    write_varint(&mut out, food.clamp(0, 20));
+    write_float(&mut out, saturation.clamp(0.0, 20.0));
+    out
+}
+
+pub fn hurt_animation_payload(entity_id: i32, yaw: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    write_varint(&mut out, entity_id);
+    write_float(&mut out, yaw);
+    out
+}
+
+pub fn entity_status_payload(entity_id: i32, status: i8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.extend_from_slice(&entity_id.to_be_bytes());
+    out.push(status as u8);
+    out
+}
+
+pub fn collect_payload(collected_id: i32, collector_id: i32, pickup_count: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    write_varint(&mut out, collected_id);
+    write_varint(&mut out, collector_id);
+    write_varint(&mut out, pickup_count.max(1));
+    out
+}
+
+/// Decodes `(window_id, slot, button, mode)` from either modern (`769..777`) or legacy (`340`)
+/// `window_click` packet payloads, skipping client-side changed-slot hashes cleanly.
+pub fn parse_window_click(payload: &[u8], legacy: bool) -> Option<(u8, i16, i8, i32)> {
+    let mut r = Reader::new(payload);
+    if legacy {
+        let win = r.read_i8()? as u8;
+        let slot = r.read_i16()?;
+        let button = r.read_i8()?;
+        let _action = r.read_i16()?;
+        let mode = r.read_varint()?;
+        Some((win, slot, button, mode))
+    } else {
+        let win = r.read_varint()? as u8;
+        let _state_id = r.read_varint()?;
+        let slot = r.read_i16()?;
+        let button = r.read_i8()?;
+        let mode = r.read_varint()?;
+        Some((win, slot, button, mode))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -685,5 +907,32 @@ mod tests {
         assert_eq!(body, payload);
         assert_eq!(consumed, framed.len());
         assert!(try_split_frame(&framed[..2]).is_none());
+    }
+
+    #[test]
+    fn modern_slot_and_window_click_roundtrip() {
+        let content = window_items_modern(0, 7, &[None, Some((257, 1))], Some((1, 16)));
+        let mut r = Reader::new(&content);
+        assert_eq!(r.read_varint(), Some(0));
+        assert_eq!(r.read_varint(), Some(7));
+        assert_eq!(r.read_varint(), Some(2));
+        assert_eq!(r.read_varint(), Some(0)); // empty slot
+        assert_eq!(r.read_varint(), Some(1)); // count 1
+        assert_eq!(r.read_varint(), Some(257)); // item id
+        assert_eq!(r.read_varint(), Some(0)); // added components
+        assert_eq!(r.read_varint(), Some(0)); // removed components
+
+        let mut click = varint(1); // window_id
+        click.extend_from_slice(&varint(7)); // state_id
+        click.extend_from_slice(&short(36)); // slot
+        click.push(0); // button
+        click.extend_from_slice(&varint(1)); // mode = shift-click
+        assert_eq!(parse_window_click(&click, false), Some((1, 36, 0, 1)));
+
+        let xp = experience_payload(0.5, 4, 42);
+        let mut rxp = Reader::new(&xp);
+        assert!((rxp.read_f32().unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(rxp.read_varint(), Some(4));
+        assert_eq!(rxp.read_varint(), Some(42));
     }
 }

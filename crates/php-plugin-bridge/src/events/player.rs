@@ -54,6 +54,28 @@ impl Event for PlayerJoinEvent {
         apply_player(&mut self.player, value);
         apply_message(&mut self.join_message, value, "join_message");
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(2);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("join_message", |w| w.write_str(&self.join_message));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "join_message" => crate::events::apply_wire_string(&mut self.join_message, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// Fired when a player disconnects from the server.
@@ -94,6 +116,30 @@ impl Event for PlayerQuitEvent {
         apply_player(&mut self.player, value);
         apply_message(&mut self.quit_message, value, "quit_message");
         apply_message(&mut self.reason, value, "reason");
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(3);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("quit_message", |w| w.write_str(&self.quit_message));
+        w.write_map_entry("reason", |w| w.write_str(&self.reason));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "quit_message" => crate::events::apply_wire_string(&mut self.quit_message, r),
+            "reason" => crate::events::apply_wire_string(&mut self.reason, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 
@@ -173,6 +219,34 @@ impl Event for PlayerChatEvent {
 
         apply_cancelled(&mut self.cancelled, value);
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(5);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("message", |w| w.write_str(&self.message));
+        w.write_map_entry("format", |w| w.write_str(&self.format));
+        w.write_map_entry("recipients", |w| w.write_str_slice(&self.recipients));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "message" => crate::events::apply_wire_string(&mut self.message, r),
+            "format" => crate::events::apply_wire_string(&mut self.format, r),
+            "recipients" => crate::events::apply_wire_recipients(&mut self.recipients, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// One endpoint of a [`PlayerMoveEvent`]: the PM `Location` datum
@@ -214,6 +288,53 @@ impl MoveLocation {
             "pitch": self.pitch,
             "world": self.world
         })
+    }
+
+    pub fn encode_wire(&self, w: &mut crate::runtime::wire::IgWriter<'_>) {
+        w.write_array_header(6);
+        w.write_map_entry("x", |w| w.write_f64(self.x));
+        w.write_map_entry("y", |w| w.write_f64(self.y));
+        w.write_map_entry("z", |w| w.write_f64(self.z));
+        w.write_map_entry("yaw", |w| w.write_f64(self.yaw));
+        w.write_map_entry("pitch", |w| w.write_f64(self.pitch));
+        w.write_map_entry("world", |w| w.write_str(&self.world));
+    }
+
+    pub fn from_wire(
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<Option<Self>, crate::error::PluginError> {
+        let Some(count) = reader.read_map_len()? else {
+            return Ok(None);
+        };
+        let mut x = None;
+        let mut y = None;
+        let mut z = None;
+        let mut yaw = 0.0;
+        let mut pitch = 0.0;
+        let mut world = String::new();
+        for _ in 0..count {
+            let key = reader.read_cow_str()?;
+            match key.as_ref() {
+                "x" | "0" => x = reader.read_f64_opt()?,
+                "y" | "1" => y = reader.read_f64_opt()?,
+                "z" | "2" => z = reader.read_f64_opt()?,
+                "yaw" => yaw = reader.read_f64_opt()?.unwrap_or(0.0),
+                "pitch" => pitch = reader.read_f64_opt()?.unwrap_or(0.0),
+                "world" => world = reader.read_opt_string()?.unwrap_or_default(),
+                _ => reader.skip_value()?,
+            }
+        }
+        let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            world,
+        }))
     }
 
     pub fn from_json(value: &Value) -> Option<Self> {
@@ -297,7 +418,20 @@ impl Event for PlayerMoveEvent {
 
     fn to_json(&self) -> Value {
         json!({
-            "player": self.player,
+            "player": {
+                "name": self.player.name,
+                "display_name": self.player.display_name,
+                "x": self.player.x,
+                "y": self.player.y,
+                "z": self.player.z,
+                "yaw": self.player.yaw,
+                "pitch": self.player.pitch,
+                "world": self.player.world,
+                "gamemode": self.player.gamemode,
+                "health": self.player.health,
+                "max_health": self.player.max_health,
+                "is_op": self.player.is_op
+            },
             "from": self.from.to_json(),
             "to": self.to.to_json(),
             "cancelled": self.cancelled
@@ -315,6 +449,44 @@ impl Event for PlayerMoveEvent {
         }
 
         apply_cancelled(&mut self.cancelled, value);
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(4);
+        w.write_str("player");
+        self.player.encode_move_subset_wire(w);
+        w.write_str("from");
+        self.from.encode_wire(w);
+        w.write_str("to");
+        self.to.encode_wire(w);
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "from" => {
+                if let Some(from) = MoveLocation::from_wire(r)? {
+                    self.from = from;
+                }
+                Ok(())
+            }
+            "to" => {
+                if let Some(to) = MoveLocation::from_wire(r)? {
+                    self.to = to;
+                }
+                Ok(())
+            }
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 
@@ -365,6 +537,30 @@ impl Event for PlayerCommandPreprocessEvent {
         apply_message(&mut self.message, value, "message");
         apply_cancelled(&mut self.cancelled, value);
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(3);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("message", |w| w.write_str(&self.message));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "message" => crate::events::apply_wire_string(&mut self.message, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// Fired when a player dies.
@@ -397,6 +593,28 @@ impl Event for PlayerDeathEvent {
     fn apply_json(&mut self, value: &Value) {
         apply_player(&mut self.player, value);
         apply_message(&mut self.death_message, value, "death_message");
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(2);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("death_message", |w| w.write_str(&self.death_message));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "death_message" => crate::events::apply_wire_string(&mut self.death_message, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 
@@ -450,6 +668,43 @@ impl Event for PlayerRespawnEvent {
         }
 
         apply_cancelled(&mut self.cancelled, value);
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(3);
+        w.write_str("player");
+        self.player.encode_wire(w)?;
+        w.write_map_entry("position", |w| {
+            w.write_array_header(3);
+            w.write_usize(0);
+            w.write_f64(self.position.0);
+            w.write_usize(1);
+            w.write_f64(self.position.1);
+            w.write_usize(2);
+            w.write_f64(self.position.2);
+        });
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "player" => crate::events::apply_wire_player(&mut self.player, r),
+            "position" => {
+                if let Some(pos) = crate::events::read_wire_position(r)? {
+                    self.position = pos;
+                }
+                Ok(())
+            }
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 

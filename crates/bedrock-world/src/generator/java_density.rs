@@ -218,6 +218,13 @@ pub enum Density {
     Add(Box<Density>, Box<Density>),
     Mul(Box<Density>, Box<Density>),
     Sub(Box<Density>, Box<Density>),
+    Div(Box<Density>, Box<Density>),
+    Negate(Box<Density>),
+    Lerp {
+        alpha: Box<Density>,
+        first: Box<Density>,
+        second: Box<Density>,
+    },
     Min(Box<Density>, Box<Density>),
     Max(Box<Density>, Box<Density>),
     Abs(Box<Density>),
@@ -231,6 +238,11 @@ pub enum Density {
         input: Box<Density>,
         min_scale: f64,
         max_scale: f64,
+    },
+    IntervalSelect {
+        input: Box<Density>,
+        thresholds: Vec<f64>,
+        functions: Vec<Density>,
     },
     /// Vanilla evaluates this subtree on the corners of a 4x8x4 cell and
     /// interpolates between them; everything outside it is sampled exactly.
@@ -267,15 +279,101 @@ pub enum Density {
     /// adds on top of the spline shape. Its parameters are constant, so the
     /// field is identical in every world.
     OldBlendedNoise(BlendedNoise),
+    /// Caches the evaluated subtree by (x, z) horizontal column.
+    Cache2D {
+        id: usize,
+        input: Box<Density>,
+    },
+    /// Caches the evaluated subtree by (x, y, z) point for the current position.
+    CacheOnce {
+        id: usize,
+        input: Box<Density>,
+    },
 }
 
-/// A cubic spline over one coordinate, as used by `offset`, `factor` and
-/// `jaggedness`. All vanilla points have zero derivatives, so evaluation is
-/// plain linear interpolation.
+fn spline_depends_on_y(spline: &Spline) -> bool {
+    if spline.coordinate.depends_on_y() {
+        return true;
+    }
+    for p in &spline.points {
+        match &p.value {
+            SplineValue::Constant(_) => {}
+            SplineValue::Spline(s) => {
+                if spline_depends_on_y(s) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+impl Density {
+    pub fn depends_on_y(&self) -> bool {
+        match self {
+            Density::Constant(_) | Density::BlendAlpha | Density::BlendOffset => false,
+            Density::Y
+            | Density::OldBlendedNoise(_)
+            | Density::Interpolated(_)
+            | Density::YClampedGradient { .. } => true,
+            Density::Noise { y_scale, .. } => *y_scale != 0.0,
+            Density::ShiftedNoise { y_scale, shift_y, .. } => {
+                *y_scale != 0.0 || shift_y.depends_on_y()
+            }
+            Density::Shift { .. } => false,
+            Density::Add(a, b)
+            | Density::Mul(a, b)
+            | Density::Sub(a, b)
+            | Density::Div(a, b)
+            | Density::Min(a, b)
+            | Density::Max(a, b) => a.depends_on_y() || b.depends_on_y(),
+            Density::Negate(a)
+            | Density::Abs(a)
+            | Density::Cube(a)
+            | Density::Square(a)
+            | Density::Squeeze(a)
+            | Density::QuarterNegative(a)
+            | Density::HalfNegative(a) => a.depends_on_y(),
+            Density::Lerp {
+                alpha,
+                first,
+                second,
+            } => alpha.depends_on_y() || first.depends_on_y() || second.depends_on_y(),
+            Density::WeirdScaledSampler { input, .. } => input.depends_on_y(),
+            Density::IntervalSelect {
+                input, functions, ..
+            } => input.depends_on_y() || functions.iter().any(|f| f.depends_on_y()),
+            Density::Clamp { input, .. } => input.depends_on_y(),
+            Density::RangeChoice {
+                input,
+                when_in_range,
+                when_out_of_range,
+                ..
+            } => {
+                input.depends_on_y()
+                    || when_in_range.depends_on_y()
+                    || when_out_of_range.depends_on_y()
+            }
+            Density::Spline(spline) => spline_depends_on_y(spline),
+            Density::Cache2D { input, .. } => input.depends_on_y(),
+            Density::CacheOnce { input, .. } => input.depends_on_y(),
+        }
+    }
+}
+
+/// A cubic Hermite spline point over one coordinate with exact derivatives.
+#[derive(Debug, Clone)]
+pub struct SplinePoint {
+    pub location: f64,
+    pub value: SplineValue,
+    pub derivative: f64,
+}
+
+/// A cubic Hermite spline over one coordinate, matching Mojang and Horizon.
 #[derive(Debug, Clone)]
 pub struct Spline {
     coordinate: Box<Density>,
-    points: Vec<(f64, SplineValue)>,
+    points: Vec<SplinePoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +647,11 @@ impl DensityRoot {
     }
 }
 
+thread_local! {
+    static CACHE_2D: std::cell::RefCell<Vec<(f64, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CACHE_ONCE: std::cell::RefCell<Vec<(f64, f64, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl TerrainDensity {
     /// Builds the terrain graph for `seed` with the default [`DensityRoot`].
     pub fn new(seed: u64) -> Self {
@@ -562,6 +665,8 @@ impl TerrainDensity {
             noises: HashMap::new(),
             samplers: Vec::new(),
             cache: Cache::new(),
+            next_cache_2d_id: 0,
+            next_cache_once_id: 0,
         };
         let root_value: Value =
             serde_json::from_str(data(root.data_path())).expect("valid json");
@@ -593,6 +698,10 @@ impl TerrainDensity {
         self.seed
     }
 
+    pub fn eval_extra(&self, name: &str, x: f64, y: f64, z: f64) -> Option<f64> {
+        self.extra.get(name).map(|node| self.eval(node, x, y, z))
+    }
+
     /// Terrain density at a block position: positive is solid rock.
     /// Trilinear interpolation of one subtree over the 4x8x4 cell that contains
     /// the position, which is what vanilla's `interpolated` node does.
@@ -607,6 +716,12 @@ impl TerrainDensity {
         let corner = |cx: i32, cy: i32, cz: i32| {
             self.eval(node, cx as f64, cy as f64, cz as f64)
         };
+        let tx = (x - x0 as f64) / 4.0;
+        let ty = (y - y0 as f64) / 8.0;
+        let tz = (z - z0 as f64) / 4.0;
+        if tx == 0.0 && ty == 0.0 && tz == 0.0 {
+            return corner(x0, y0, z0);
+        }
         let c000 = corner(x0, y0, z0);
         let c100 = corner(x1, y0, z0);
         let c010 = corner(x0, y1, z0);
@@ -615,9 +730,6 @@ impl TerrainDensity {
         let c101 = corner(x1, y0, z1);
         let c011 = corner(x0, y1, z1);
         let c111 = corner(x1, y1, z1);
-        let tx = (x - x0 as f64) / 4.0;
-        let ty = (y - y0 as f64) / 8.0;
-        let tz = (z - z0 as f64) / 4.0;
         let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
         lerp(
             tz,
@@ -676,18 +788,37 @@ impl TerrainDensity {
                 xz_scale,
                 y_scale,
             } => {
-                let sx = self.eval(shift_x, x, y, z) * 4.0;
-                let sy = self.eval(shift_y, x, y, z) * 4.0;
-                let sz = self.eval(shift_z, x, y, z) * 4.0;
+                let sx = self.eval(shift_x, x, y, z);
+                let sy = self.eval(shift_y, x, y, z);
+                let sz = self.eval(shift_z, x, y, z);
                 self.samplers[*noise].sample(
-                    (x + sx) * xz_scale,
-                    (y + sy) * y_scale,
-                    (z + sz) * xz_scale,
+                    x * xz_scale + sx,
+                    y * y_scale + sy,
+                    z * xz_scale + sz,
                 )
             }
             Density::Add(a, b) => self.eval(a, x, y, z) + self.eval(b, x, y, z),
             Density::Mul(a, b) => self.eval(a, x, y, z) * self.eval(b, x, y, z),
             Density::Sub(a, b) => self.eval(a, x, y, z) - self.eval(b, x, y, z),
+            Density::Div(a, b) => {
+                let denom = self.eval(b, x, y, z);
+                if denom == 0.0 {
+                    0.0
+                } else {
+                    self.eval(a, x, y, z) / denom
+                }
+            }
+            Density::Negate(a) => -self.eval(a, x, y, z),
+            Density::Lerp {
+                alpha,
+                first,
+                second,
+            } => {
+                let a = self.eval(alpha, x, y, z);
+                let f = self.eval(first, x, y, z);
+                let s = self.eval(second, x, y, z);
+                f + a * (s - f)
+            }
             Density::Min(a, b) => self.eval(a, x, y, z).min(self.eval(b, x, y, z)),
             Density::Max(a, b) => self.eval(a, x, y, z).max(self.eval(b, x, y, z)),
             Density::Abs(a) => self.eval(a, x, y, z).abs(),
@@ -712,6 +843,24 @@ impl TerrainDensity {
                 self.samplers[*noise]
                     .sample(x * scale, y * scale, z * scale)
                     .abs()
+            }
+            Density::IntervalSelect {
+                input,
+                thresholds,
+                functions,
+            } => {
+                let val = self.eval(input, x, y, z);
+                let mut idx = 0;
+                while idx < thresholds.len() && val >= thresholds[idx] {
+                    idx += 1;
+                }
+                if idx < functions.len() {
+                    self.eval(&functions[idx], x, y, z)
+                } else if let Some(last) = functions.last() {
+                    self.eval(last, x, y, z)
+                } else {
+                    0.0
+                }
             }
             Density::Clamp { input, min, max } => self.eval(input, x, y, z).clamp(*min, *max),
             Density::QuarterNegative(a) => {
@@ -777,35 +926,98 @@ impl TerrainDensity {
             // TODO: the classic 1.17 `BlendedNoise`. Until it is ported the
             // terrain loses its 3D detail and only keeps the spline shape.
             Density::OldBlendedNoise(noise) => noise.sample(x, y, z),
+            Density::Cache2D { id, input } => {
+                let cached = CACHE_2D.with(|c| {
+                    let b = c.borrow();
+                    if *id < b.len() {
+                        let (cx, cz, cv) = b[*id];
+                        if cx == x && cz == z && !cv.is_nan() {
+                            return Some(cv);
+                        }
+                    }
+                    None
+                });
+                if let Some(val) = cached {
+                    return val;
+                }
+                let val = self.eval(input, x, y, z);
+                CACHE_2D.with(|c| {
+                    let mut b = c.borrow_mut();
+                    if *id >= b.len() {
+                        b.resize(*id + 16, (f64::NAN, f64::NAN, f64::NAN));
+                    }
+                    b[*id] = (x, z, val);
+                });
+                val
+            }
+            Density::CacheOnce { id, input } => {
+                let cached = CACHE_ONCE.with(|c| {
+                    let b = c.borrow();
+                    if *id < b.len() {
+                        let (cx, cy, cz, cv) = b[*id];
+                        if cx == x && cy == y && cz == z && !cv.is_nan() {
+                            return Some(cv);
+                        }
+                    }
+                    None
+                });
+                if let Some(val) = cached {
+                    return val;
+                }
+                let val = self.eval(input, x, y, z);
+                CACHE_ONCE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    if *id >= b.len() {
+                        b.resize(*id + 16, (f64::NAN, f64::NAN, f64::NAN, f64::NAN));
+                    }
+                    b[*id] = (x, y, z, val);
+                });
+                val
+            }
         }
     }
 
     fn apply_spline(&self, spline: &Spline, value: f64, x: f64, y: f64, z: f64) -> f64 {
-        let (Some(first), Some(last)) = (spline.points.first(), spline.points.last()) else {
+        if spline.points.is_empty() {
             return 0.0;
-        };
-        if value <= first.0 {
-            return self.apply_spline_value(&first.1, x, y, z);
         }
-        if value >= last.0 {
-            return self.apply_spline_value(&last.1, x, y, z);
-        }
-        for window in spline.points.windows(2) {
-            let (from, from_value) = &window[0];
-            let (to, to_value) = &window[1];
-            if value <= *to {
-                let span = to - from;
-                let t = if span == 0.0 {
-                    0.0
-                } else {
-                    (value - from) / span
-                };
-                let low = self.apply_spline_value(from_value, x, y, z);
-                let high = self.apply_spline_value(to_value, x, y, z);
-                return low + t * (high - low);
+        // Vanilla / Horizon binarySearch finds the first strictly greater location.
+        let mut first = 0;
+        let mut remaining = spline.points.len();
+        while remaining != 0 {
+            let half = remaining / 2;
+            let middle = first + half;
+            if value < spline.points[middle].location {
+                remaining = half;
+            } else {
+                first = middle + 1;
+                remaining -= half + 1;
             }
         }
-        self.apply_spline_value(&last.1, x, y, z)
+        if first == 0 || first == spline.points.len() {
+            let endpoint = if first == 0 { 0 } else { first - 1 };
+            let point = &spline.points[endpoint];
+            let val = self.apply_spline_value(&point.value, x, y, z);
+            return if point.derivative == 0.0 {
+                val
+            } else {
+                val + point.derivative * (value - point.location)
+            };
+        }
+        let left = &spline.points[first - 1];
+        let right = &spline.points[first];
+        let width = right.location - left.location;
+        if width <= 0.0 {
+            return self.apply_spline_value(&left.value, x, y, z);
+        }
+        let alpha = (value - left.location) / width;
+        let left_value = self.apply_spline_value(&left.value, x, y, z);
+        let right_value = self.apply_spline_value(&right.value, x, y, z);
+        let left_correction = left.derivative * width - (right_value - left_value);
+        let right_correction = -right.derivative * width + (right_value - left_value);
+        let linear = left_value + alpha * (right_value - left_value);
+        let correction = left_correction + alpha * (right_correction - left_correction);
+        linear + (alpha * (1.0 - alpha)) * correction
     }
 
     fn apply_spline_value(&self, value: &SplineValue, x: f64, y: f64, z: f64) -> f64 {
@@ -866,6 +1078,8 @@ struct Builder {
     noises: HashMap<String, (usize, Vec<f64>, i32)>,
     samplers: Vec<NormalNoise>,
     cache: Cache,
+    next_cache_2d_id: usize,
+    next_cache_once_id: usize,
 }
 
 impl Builder {
@@ -875,13 +1089,18 @@ impl Builder {
         }
         let parameters: Value =
             serde_json::from_str(noise_parameters(name)).expect("valid noise json");
-        let amplitudes: Vec<f64> = parameters["amplitudes"]
-            .as_array()
-            .expect("amplitudes")
-            .iter()
-            .map(|v| v.as_f64().expect("amplitude"))
-            .collect();
-        let first_octave = parameters["firstOctave"].as_i64().expect("firstOctave") as i32;
+        let amplitudes: Vec<f64> = if let Some(arr) = parameters["amplitudes"].as_array() {
+            arr.iter().map(|v| v.as_f64().expect("amplitude")).collect()
+        } else if let Some(arr) = parameters["amplitude_modifiers"].as_array() {
+            arr.iter().map(|v| v.as_f64().expect("amplitude")).collect()
+        } else {
+            let count = parameters["octave_count"].as_u64().unwrap_or(1) as usize;
+            vec![1.0; count]
+        };
+        let first_octave = parameters["firstOctave"]
+            .as_i64()
+            .or_else(|| parameters["base_octave"].as_i64())
+            .expect("firstOctave or base_octave") as i32;
         let index = self.samplers.len();
         let sampler = NormalNoise::new(self.seed, salt_for(name), &amplitudes, first_octave);
         self.samplers.push(sampler);
@@ -891,67 +1110,161 @@ impl Builder {
     }
 
     fn build(&mut self, value: &Value) -> Density {
+        if value.is_null() {
+            return Density::Constant(0.0);
+        }
         if let Some(number) = value.as_f64() {
             return Density::Constant(number);
         }
         if let Some(reference) = value.as_str() {
             return self.reference(reference);
         }
-        let kind = value["type"].as_str().expect("density function type");
-        let child = |builder: &mut Builder, key: &str| Box::new(builder.build(&value[key]));
+        let Some(kind) = value["type"].as_str() else {
+            panic!("Missing 'type' in density value: {value:?}");
+        };
+        let child_arg = |builder: &mut Builder, key1: &str, key2: &str| {
+            if !value[key1].is_null() {
+                Box::new(builder.build(&value[key1]))
+            } else {
+                Box::new(builder.build(&value[key2]))
+            }
+        };
+        let unary_child = |builder: &mut Builder| {
+            if !value["input"].is_null() {
+                Box::new(builder.build(&value["input"]))
+            } else {
+                Box::new(builder.build(&value["argument"]))
+            }
+        };
         match kind {
-            "minecraft:constant" => Density::Constant(value["argument"].as_f64().unwrap_or(0.0)),
+            "minecraft:constant" => Density::Constant(
+                value["argument"]
+                    .as_f64()
+                    .or_else(|| value["value"].as_f64())
+                    .unwrap_or(0.0),
+            ),
             "minecraft:y" => Density::Y,
             "minecraft:blend_alpha" => Density::BlendAlpha,
             "minecraft:blend_offset" => Density::BlendOffset,
-            "minecraft:noise" => Density::Noise {
-                noise: self.noise(value["noise"].as_str().expect("noise")),
-                xz_scale: value["xz_scale"].as_f64().unwrap_or(1.0),
-                y_scale: value["y_scale"].as_f64().unwrap_or(1.0),
-            },
-            "minecraft:shifted_noise" => {
+            "minecraft:noise" | "minecraft:shifted_noise" => {
                 let noise = self.noise(value["noise"].as_str().expect("noise"));
-                let shift_x = child(self, "shift_x");
-                let shift_y = child(self, "shift_y");
-                let shift_z = child(self, "shift_z");
-                Density::ShiftedNoise {
-                    noise,
-                    shift_x,
-                    shift_y,
-                    shift_z,
-                    xz_scale: value["xz_scale"].as_f64().unwrap_or(1.0),
-                    y_scale: value["y_scale"].as_f64().unwrap_or(1.0),
+                let xz_scale = value["xz_scale"].as_f64().unwrap_or(1.0);
+                let y_scale = value["y_scale"].as_f64().unwrap_or(1.0);
+                let has_shift = !value["shift_x"].is_null()
+                    || !value["shift_y"].is_null()
+                    || !value["shift_z"].is_null();
+                if has_shift {
+                    let shift_x = if !value["shift_x"].is_null() {
+                        Box::new(self.build(&value["shift_x"]))
+                    } else {
+                        Box::new(Density::Constant(0.0))
+                    };
+                    let shift_y = if !value["shift_y"].is_null() {
+                        Box::new(self.build(&value["shift_y"]))
+                    } else {
+                        Box::new(Density::Constant(0.0))
+                    };
+                    let shift_z = if !value["shift_z"].is_null() {
+                        Box::new(self.build(&value["shift_z"]))
+                    } else {
+                        Box::new(Density::Constant(0.0))
+                    };
+                    Density::ShiftedNoise {
+                        noise,
+                        shift_x,
+                        shift_y,
+                        shift_z,
+                        xz_scale,
+                        y_scale,
+                    }
+                } else {
+                    Density::Noise {
+                        noise,
+                        xz_scale,
+                        y_scale,
+                    }
                 }
             }
             "minecraft:add" => {
-                let a = child(self, "argument1");
-                let b = child(self, "argument2");
+                let a = child_arg(self, "left", "argument1");
+                let b = child_arg(self, "right", "argument2");
                 Density::Add(a, b)
             }
             "minecraft:mul" => {
-                let a = child(self, "argument1");
-                let b = child(self, "argument2");
+                let a = child_arg(self, "left", "argument1");
+                let b = child_arg(self, "right", "argument2");
                 Density::Mul(a, b)
             }
             "minecraft:sub" => {
-                let a = child(self, "argument1");
-                let b = child(self, "argument2");
+                let a = child_arg(self, "left", "argument1");
+                let b = child_arg(self, "right", "argument2");
                 Density::Sub(a, b)
             }
+            "minecraft:div" => {
+                let a = child_arg(self, "left", "argument1");
+                let b = child_arg(self, "right", "argument2");
+                Density::Div(a, b)
+            }
+            "minecraft:negate" => Density::Negate(unary_child(self)),
+            "minecraft:lerp" => {
+                let alpha = Box::new(self.build(&value["alpha"]));
+                let first = if !value["first"].is_null() {
+                    Box::new(self.build(&value["first"]))
+                } else {
+                    child_arg(self, "left", "argument1")
+                };
+                let second = if !value["second"].is_null() {
+                    Box::new(self.build(&value["second"]))
+                } else {
+                    child_arg(self, "right", "argument2")
+                };
+                Density::Lerp {
+                    alpha,
+                    first,
+                    second,
+                }
+            }
+            "minecraft:beardifier"
+            | "minecraft:end_outer_islands"
+            | "minecraft:find_top_surface"
+            | "minecraft:distance_to_point" => Density::Constant(0.0),
+            "minecraft:slice" => unary_child(self).as_ref().clone(),
+            "minecraft:interval_select" => {
+                let input = if !value["input"].is_null() {
+                    Box::new(self.build(&value["input"]))
+                } else {
+                    Box::new(Density::Constant(0.0))
+                };
+                let thresholds = if let Some(arr) = value["thresholds"].as_array() {
+                    arr.iter().filter_map(|v| v.as_f64()).collect()
+                } else {
+                    Vec::new()
+                };
+                let functions = if let Some(arr) = value["functions"].as_array() {
+                    arr.iter().map(|v| self.build(v)).collect()
+                } else {
+                    Vec::new()
+                };
+                Density::IntervalSelect {
+                    input,
+                    thresholds,
+                    functions,
+                }
+            }
             "minecraft:min" => {
-                let a = child(self, "argument1");
-                let b = child(self, "argument2");
+                let a = child_arg(self, "left", "argument1");
+                let b = child_arg(self, "right", "argument2");
                 Density::Min(a, b)
             }
             "minecraft:max" => {
-                let a = child(self, "argument1");
-                let b = child(self, "argument2");
+                let a = child_arg(self, "left", "argument1");
+                let b = child_arg(self, "right", "argument2");
                 Density::Max(a, b)
             }
-            "minecraft:abs" => Density::Abs(child(self, "argument")),
-            "minecraft:cube" => Density::Cube(child(self, "argument")),
-            "minecraft:square" => Density::Square(child(self, "argument")),
-            "minecraft:squeeze" => Density::Squeeze(child(self, "argument")),
+            "minecraft:abs" => Density::Abs(unary_child(self)),
+            "minecraft:cube" => Density::Cube(unary_child(self)),
+            "minecraft:square" => Density::Square(unary_child(self)),
+            "minecraft:squeeze" => Density::Squeeze(unary_child(self)),
             "minecraft:weird_scaled_sampler" => {
                 let (min_scale, max_scale) = match value["rarity_value_mapper"].as_str() {
                     Some("type_2") => (0.5, 3.0),
@@ -960,19 +1273,19 @@ impl Builder {
                 let name = value["noise"].as_str().expect("noise").to_string();
                 Density::WeirdScaledSampler {
                     noise: self.noise(&name),
-                    input: child(self, "input"),
+                    input: unary_child(self),
                     min_scale,
                     max_scale,
                 }
             }
-            "minecraft:interpolated" => Density::Interpolated(child(self, "argument")),
+            "minecraft:interpolated" => Density::Interpolated(unary_child(self)),
             // The world has no neighbours to blend with, so the blend factor is
             // 1 and the offset 0: the node is a plain pass-through.
-            "minecraft:blend_density" => *child(self, "argument"),
-            "minecraft:quarter_negative" => Density::QuarterNegative(child(self, "argument")),
-            "minecraft:half_negative" => Density::HalfNegative(child(self, "argument")),
+            "minecraft:blend_density" => *unary_child(self),
+            "minecraft:quarter_negative" => Density::QuarterNegative(unary_child(self)),
+            "minecraft:half_negative" => Density::HalfNegative(unary_child(self)),
             "minecraft:clamp" => {
-                let input = child(self, "input");
+                let input = unary_child(self);
                 Density::Clamp {
                     input,
                     min: value["min"].as_f64().unwrap_or(f64::MIN),
@@ -980,16 +1293,36 @@ impl Builder {
                 }
             }
             "minecraft:spline" => Density::Spline(self.spline(&value["spline"], value)),
-            "minecraft:y_clamped_gradient" => Density::YClampedGradient {
-                from_y: value["from_y"].as_f64().expect("from_y"),
-                to_y: value["to_y"].as_f64().expect("to_y"),
-                from_value: value["from_value"].as_f64().expect("from_value"),
-                to_value: value["to_value"].as_f64().expect("to_value"),
-            },
+            "minecraft:gradient" | "minecraft:y_clamped_gradient" => {
+                let from_y = value["from_coordinate"]
+                    .as_f64()
+                    .or_else(|| value["from_y"].as_f64())
+                    .unwrap_or(-64.0);
+                let to_y = value["to_coordinate"]
+                    .as_f64()
+                    .or_else(|| value["to_y"].as_f64())
+                    .unwrap_or(320.0);
+                let from_value = value["from_value"].as_f64().unwrap_or(1.5);
+                let to_value = value["to_value"].as_f64().unwrap_or(-1.5);
+                Density::YClampedGradient {
+                    from_y,
+                    to_y,
+                    from_value,
+                    to_value,
+                }
+            }
             "minecraft:range_choice" => {
-                let input = child(self, "input");
-                let when_in_range = child(self, "when_in_range");
-                let when_out_of_range = child(self, "when_out_of_range");
+                let input = unary_child(self);
+                let when_in_range = if !value["when_in_range"].is_null() {
+                    Box::new(self.build(&value["when_in_range"]))
+                } else {
+                    Box::new(self.build(&value["in_range"]))
+                };
+                let when_out_of_range = if !value["when_out_of_range"].is_null() {
+                    Box::new(self.build(&value["when_out_of_range"]))
+                } else {
+                    Box::new(self.build(&value["out_of_range"]))
+                };
                 Density::RangeChoice {
                     input,
                     min: value["min_inclusive"].as_f64().expect("min_inclusive"),
@@ -999,7 +1332,7 @@ impl Builder {
                 }
             }
             "minecraft:old_blended_noise" => {
-                Density::OldBlendedNoise(BlendedNoise::base_3d_noise())
+                Density::OldBlendedNoise(BlendedNoise::base_3d_noise(self.seed))
             }
             "minecraft:shift_a" | "minecraft:shift_b" => {
                 // Both wrap the `offset` noise at a quarter scale; `shift_b`
@@ -1010,11 +1343,30 @@ impl Builder {
                     swapped,
                 }
             }
-            // Caches and interpolation do not change the value at a point.
-            "minecraft:flat_cache"
-            | "minecraft:cache_2d"
-            | "minecraft:cache_once"
-            | "minecraft:cache_all_in_cell" => self.build(&value["argument"]),
+            "minecraft:flat_cache" | "minecraft:cache_2d" => {
+                let input = unary_child(self);
+                let id = self.next_cache_2d_id;
+                self.next_cache_2d_id += 1;
+                Density::Cache2D { id, input }
+            }
+            "minecraft:cache_once" => {
+                let input = unary_child(self);
+                let id = self.next_cache_once_id;
+                self.next_cache_once_id += 1;
+                Density::CacheOnce { id, input }
+            }
+            "minecraft:cache" | "minecraft:cache_all_in_cell" => {
+                let input = unary_child(self);
+                if !input.depends_on_y() {
+                    let id = self.next_cache_2d_id;
+                    self.next_cache_2d_id += 1;
+                    Density::Cache2D { id, input }
+                } else {
+                    let id = self.next_cache_once_id;
+                    self.next_cache_once_id += 1;
+                    Density::CacheOnce { id, input }
+                }
+            }
             other => panic!("unsupported density function: {other}"),
         }
     }
@@ -1027,13 +1379,18 @@ impl Builder {
         let mut points = Vec::new();
         for point in value["points"].as_array().expect("points") {
             let location = point["location"].as_f64().expect("location");
+            let derivative = point.get("derivative").and_then(|d| d.as_f64()).unwrap_or(0.0);
             let value_node = &point["value"];
             let spline_value = if value_node.get("coordinate").is_some() {
                 SplineValue::Spline(Box::new(self.spline(value_node, value)))
             } else {
                 SplineValue::Constant(value_node.as_f64().expect("spline value"))
             };
-            points.push((location, spline_value));
+            points.push(SplinePoint {
+                location,
+                value: spline_value,
+                derivative,
+            });
         }
         Spline {
             coordinate,
@@ -1059,7 +1416,15 @@ impl Builder {
         };
         let value: Value =
             serde_json::from_str(data(file)).unwrap_or_else(|_| panic!("missing data for {name}"));
-        let node = self.build(&value);
+        let mut node = self.build(&value);
+        if !node.depends_on_y() && !matches!(node, Density::Cache2D { .. }) {
+            let id = self.next_cache_2d_id;
+            self.next_cache_2d_id += 1;
+            node = Density::Cache2D {
+                id,
+                input: Box::new(node),
+            };
+        }
         self.cache.insert(name.to_string(), node.clone());
         node
     }

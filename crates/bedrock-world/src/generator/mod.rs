@@ -12,6 +12,7 @@ pub mod bds_terrain;
 pub mod caves;
 pub mod cubiomes;
 pub mod flat;
+pub mod horizon;
 pub mod java_biome_tree;
 pub mod java_blended_noise;
 pub mod java_density;
@@ -22,12 +23,16 @@ pub mod noise;
 pub mod normal;
 pub mod populators;
 pub mod random;
+pub mod shape_comparator;
 pub mod structures;
+pub mod surface_rules;
+pub mod vanilla;
 
 pub use bds_noise_params::{BEDROCK_CLIMATE_SEEDS, BedrockNoiseConfig, CLIMATE_TEMPERATURE, CLIMATE_HUMIDITY, CLIMATE_CONTINENTALNESS, CLIMATE_EROSION, CLIMATE_PEAKS_AND_VALLEYS, CLIMATE_WEIRDNESS, bedrock_string_seed, get_climate_seed_by_name};
 pub use bds_seed_hash::{bedrock_string_to_seed, bedrock_string_seed_to_u64, murmur3_32};
 pub use bds_terrain::{BDSTerrain, BDS_SEA_LEVEL};
 pub use flat::FlatGenerator;
+pub use horizon::HorizonGenerator;
 pub use java_biomes::{JavaBiomes, DoublePerlinNoise as JavaDoublePerlinNoise};
 pub use java_density::{DensityRoot, TerrainDensity};
 pub use java_terrain::{
@@ -36,11 +41,19 @@ pub use java_terrain::{
 };
 pub use manager::{ChunkManager, ChunkManager3x3};
 pub use normal::NormalGenerator;
+pub use shape_comparator::{ShapeDiffReport, TerrainShape, TerrainShapeMatrix};
+pub use surface_rules::SurfaceRules;
+pub use vanilla::VanillaGenerator;
 
 /// Common trait for Bedrock world generators.
 pub trait WorldGenerator: Send + Sync {
     /// Returns the Bedrock generator type (1 = Flat, 2 = Default/Infinite).
     fn generator_type(&self) -> i32;
+
+    /// Which generator this is, for the startup log.
+    fn name(&self) -> &'static str {
+        "vanilla"
+    }
 
     /// Seed the world was generated with, reported by `/seed`.
     fn seed(&self) -> i64 {
@@ -119,11 +132,26 @@ pub trait WorldGenerator: Send + Sync {
     }
 }
 
-/// Creates a `WorldGenerator` from a level-type string ("flat", "normal"/"default", or "bds") and a seed.
+/// The 26.3 generator when its resource bundle is present, else the in-house
+/// one: `vanilla` and `default` mean "the Java 26.3 world", and the bundle is
+/// what makes it exactly that.
+fn horizon_or_vanilla(seed: u64) -> Arc<dyn WorldGenerator> {
+    match HorizonGenerator::from_env(seed) {
+        Ok(generator) => Arc::new(generator),
+        Err(e) => {
+            tracing::warn!("level-type horizon unavailable, falling back to vanilla: {e}");
+            Arc::new(VanillaGenerator::new(seed))
+        }
+    }
+}
+
+/// Creates a `WorldGenerator` from a level-type string ("vanilla"/"horizon"/"default", "flat", or legacy aliases) and a seed.
 pub fn create_generator(level_type: &str, seed: u64) -> Arc<dyn WorldGenerator> {
     match level_type.to_lowercase().as_str() {
         "flat" => Arc::new(FlatGenerator::new()),
-        "bds" => Arc::new(BDSTerrain::new(seed)),
-        _ => Arc::new(NormalGenerator::new(seed as i64)),
+        "horizon" | "vanilla" | "default" => horizon_or_vanilla(seed),
+        "bds" | "normal" | "legacy" | "pocketmine" | _ => {
+            Arc::new(VanillaGenerator::new(seed))
+        }
     }
 }

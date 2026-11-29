@@ -150,12 +150,12 @@ Resolución por sesión:
 `crates/java-protocol/src/scoreboard.rs` (payloads) +
 `take_scoreboard_java_frames` (diff por jugador en `session.rs`):
 
-| Paquete | 340 (1.12.2) | 769 (1.21.4) | 770/773/774/775 |
+| Paquete | 340 (1.12.2) | 769 (1.21.4) | 770/773/774/775/777 |
 |---|---|---|---|
-| `scoreboard_objective` | `0x42` | 100 | 99 / 104 / 104 / 106 |
-| `scoreboard_score` | `0x45` | 104 | 103 / 108 / 108 / 110 |
-| `scoreboard_display_objective` | `0x3B` | 92 | 91 / 96 / 96 / 98 |
-| `reset_score` | — | 73 | 72 / 77 / 77 / 79 |
+| `scoreboard_objective` | `0x42` | 100 | 99 / 104 / 104 / 106 / 108 |
+| `scoreboard_score` | `0x45` | 104 | 103 / 108 / 108 / 110 / 112 |
+| `scoreboard_display_objective` | `0x3B` | 92 | 91 / 96 / 96 / 98 / 100 |
+| `reset_score` | — | 73 | 72 / 77 / 77 / 79 / 80 |
 
 Funciones: `modern_objective_create/remove/update`,
 `modern_score_payload`, `modern_reset_score_payload` (el borrado
@@ -323,7 +323,7 @@ Payload `UUID(16) + VarInt(action)`; ids por protocolo (la pregunta
 |---|---|---|
 | 340 | 1.12.2 | `0x0C` |
 | 769 | 1.21.4 | `0x0A` |
-| 770–775 | 1.21.5+ | `0x09` |
+| 770–777 | 1.21.5+ | `0x09` |
 
 Acciones: `0 ADD` (title, health f32, color, dividers, flags),
 `1 REMOVE`, `2 UPDATE_HEALTH`, `3 UPDATE_TITLE`, `4 UPDATE_STYLE`

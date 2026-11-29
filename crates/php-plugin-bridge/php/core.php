@@ -241,6 +241,20 @@ namespace pocketmine {
             return $this->getDataPath() . 'plugins' . DIRECTORY_SEPARATOR;
         }
 
+        public function getWorldPath(): string
+        {
+            if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
+                $info = \pocketmine\runtime\Bridge::hostCall('server.info', []);
+                if (is_array($info) && isset($info['world_path']) && is_string($info['world_path']) && $info['world_path'] !== '') {
+                    $path = $info['world_path'];
+                    return (str_ends_with($path, '/') || str_ends_with($path, '\\'))
+                        ? $path
+                        : $path . DIRECTORY_SEPARATOR;
+                }
+            }
+            return $this->getDataPath() . 'worlds' . DIRECTORY_SEPARATOR;
+        }
+
         public function getVersion(): string
         {
             return '5.51.2-dev';

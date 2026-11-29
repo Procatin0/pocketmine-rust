@@ -187,6 +187,29 @@ const BLOCKS_BY_PROTOCOL_ROWS: &[(i32, &str, i32)] = &[
     (775, "snow", 6919),
     (775, "dandelion", 2321),
     (775, "poppy", 2324),
+    (777, "bedrock", 88),
+    (777, "water", 89),
+    (777, "sand", 121),
+    (777, "gravel", 127),
+    (777, "gold_ore", 132),
+    (777, "iron_ore", 134),
+    (777, "coal_ore", 136),
+    (777, "oak_log", 140),
+    (777, "spruce_log", 143),
+    (777, "birch_log", 146),
+    (777, "oak_leaves", 294),
+    (777, "spruce_leaves", 322),
+    (777, "birch_leaves", 350),
+    (777, "lapis_ore", 662),
+    (777, "sandstone", 677),
+    (777, "redstone_ore", 8552),
+    (777, "diamond_ore", 6863),
+    (777, "emerald_ore", 11315),
+    (777, "short_grass", 2363),
+    (777, "tall_grass", 14771),
+    (777, "snow", 8589),
+    (777, "dandelion", 3813),
+    (777, "poppy", 3816),
 ];
 
 impl ModernProfile {
@@ -198,6 +221,7 @@ impl ModernProfile {
             773 => "1.21.9",
             774 => "1.21.11",
             775 => "26.1",
+            777 => "26.3",
             _ => return None,
         };
         Some(Self { protocol, name })
@@ -254,7 +278,9 @@ impl ModernProfile {
     /// 774-775); index 0 is `minecraft:badlands`, so sending 0 would
     /// paint the world with badlands instead of plains.
     pub fn plains_biome(&self) -> i32 {
-        if self.protocol >= 774 {
+        if self.protocol >= 777 {
+            41
+        } else if self.protocol >= 774 {
             40
         } else {
             39
@@ -400,6 +426,14 @@ impl ModernChunk {
         (86..=117).contains(&state)
     }
 
+    pub fn is_fluid_for_protocol(protocol: i32, state: i32) -> bool {
+        if protocol >= 777 {
+            (89..=120).contains(&state)
+        } else {
+            (86..=117).contains(&state)
+        }
+    }
+
     /// Java `hasFluid()` for a section: `fluidCount > 0`.
     pub fn has_fluid(fluid_count: u16) -> bool {
         fluid_count > 0
@@ -459,7 +493,7 @@ impl ModernChunk {
 
             if java_palette.len() == 1 {
                 let only = java_palette[0];
-                let fluid_single = if Self::is_fluid(only) {
+                let fluid_single = if Self::is_fluid_for_protocol(profile.protocol, only) {
                     BLOCK_ENTRIES as u16
                 } else {
                     0
@@ -511,7 +545,7 @@ impl ModernChunk {
                 if state != Self::AIR {
                     count += 1;
                 }
-                if Self::is_fluid(state) {
+                if Self::is_fluid_for_protocol(profile.protocol, state) {
                     fluids += 1;
                 }
                 packed[entry / out_per_long] |=
@@ -1028,6 +1062,10 @@ mod tests {
         assert!(!ModernChunk::is_fluid(85)); // bedrock
         assert!(!ModernChunk::is_fluid(118)); // sand
         assert!(!ModernChunk::is_fluid(0));
+        assert!(ModernChunk::is_fluid_for_protocol(777, 89)); // water source in 26.3
+        assert!(ModernChunk::is_fluid_for_protocol(777, 120)); // flowing lava end in 26.3
+        assert!(!ModernChunk::is_fluid_for_protocol(777, 88)); // bedrock in 26.3
+        assert!(!ModernChunk::is_fluid_for_protocol(777, 121)); // sand in 26.3
         assert!(ModernChunk::has_fluid(812));
         assert!(!ModernChunk::has_fluid(0));
     }
@@ -1037,6 +1075,7 @@ mod tests {
         let p769 = ModernProfile::for_protocol(769).unwrap();
         let p770 = ModernProfile::for_protocol(770).unwrap();
         let p775 = ModernProfile::for_protocol(775).unwrap();
+        let p777 = ModernProfile::for_protocol(777).unwrap();
         assert!(p769.heightmaps_as_nbt());
         assert!(!p770.heightmaps_as_nbt());
         assert!(p769.palette_data_has_length());
@@ -1045,24 +1084,33 @@ mod tests {
             .unwrap()
             .sections_have_fluid_count());
         assert!(p775.sections_have_fluid_count());
+        assert!(p777.sections_have_fluid_count());
         assert_eq!(p769.plains_biome(), 39);
         assert_eq!(p775.plains_biome(), 40);
+        assert_eq!(p777.plains_biome(), 41);
         assert!(ModernProfile::for_protocol(769).is_some());
+        assert!(ModernProfile::for_protocol(777).is_some());
         assert!(ModernProfile::for_protocol(999).is_none());
     }
 
     #[test]
     fn biome_registry_indexes_plains_vs_badlands() {
         // Legacy biome ids: plains 1 / badlands 37 (niduy `BIOME`).
-        // Worldgen registry indexes: plains 39/40, badlands 0 — sending
-        // 0 as "plains" would paint badlands. All 5 profiles agree on 0.
-        for protocol in [769, 770, 773, 774, 775] {
+        // Worldgen registry indexes: plains 39/40/41, badlands 0 — sending
+        // 0 as "plains" would paint badlands. All profiles agree on 0.
+        for protocol in [769, 770, 773, 774, 775, 777] {
             let profile = ModernProfile::for_protocol(protocol).unwrap();
             assert_eq!(profile.badlands_biome(), 0, "protocolo {protocol}");
             assert_ne!(profile.plains_biome(), profile.badlands_biome());
             assert_eq!(
                 profile.plains_biome(),
-                if protocol >= 774 { 40 } else { 39 },
+                if protocol >= 777 {
+                    41
+                } else if protocol >= 774 {
+                    40
+                } else {
+                    39
+                },
                 "protocolo {protocol}"
             );
         }

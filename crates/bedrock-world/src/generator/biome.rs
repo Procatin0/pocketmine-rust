@@ -137,7 +137,7 @@ static SNOWY_COVER: &[u32] = &[
 ];
 
 static RIVER_COVER: &[u32] = &[
-    block_id::DIRT,
+    block_id::GRASS_BLOCK,
     block_id::DIRT,
     block_id::DIRT,
     block_id::DIRT,
@@ -215,6 +215,16 @@ static _EMPTY_COVER: &[u32] = &[];
 /// Bare rock cover, for surfaces that are too steep to hold soil.
 pub fn stone_cover() -> &'static [u32] {
     STONE_COVER
+}
+
+/// Sand cover for river banks and beaches.
+pub fn sandy_cover() -> &'static [u32] {
+    SANDY_COVER
+}
+
+/// Gravel cover for shores and beds.
+pub fn gravel_cover() -> &'static [u32] {
+    GRAVEL_COVER
 }
 
 pub fn get_biome_info(id: u8) -> BiomeInfo {

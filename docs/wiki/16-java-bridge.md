@@ -14,7 +14,7 @@ como plugin. Lee:
 - `crates/java-protocol/src/{protocol,modern,nbt,scoreboard,bossbar}.rs`
   — primitivas de cable big-endian byte a byte idénticas a
   `plugins/JavaBridge/src/javabridge/Protocol.php` (1.12.2 / 340
-  más helpers compartidos de 769–775).
+  más helpers compartidos de 769–777).
 - `crates/server-core/src/{java_hooks,java_sync}.rs` — `CoreHooks`,
   implementación en producción de `ServerHooks`.
 - `crates/bedrock-world/src/java_chunk.rs` — `ModernChunk` /
@@ -44,9 +44,10 @@ Protocolos soportados:
 | 773 | 1.21.9 | `java-bridge::profile::TABLE_773` |
 | 774 | 1.21.11 | `java-bridge::profile::TABLE_774` |
 | 775 | 26.1 | `java-bridge::profile::TABLE_775` |
+| 777 | 26.3 | `java-bridge::profile::TABLE_777` |
 
 > [!IMPORTANT]
-> **Prioridad de desarrollo**: La implementación de Java Edition está **priorizada para la versión 26.1 (protocolo 775)** como versión principal de compatibilidad. Posteriormente se irá añadiendo y completando el soporte para las versiones más antiguas.
+> **Prioridad de desarrollo**: La implementación de Java Edition está **priorizada para la versión 26.3 (protocolo 777)** como versión principal de compatibilidad. Posteriormente se irá añadiendo y completando el soporte para las versiones más antiguas.
 
 La tabla moderna (`ModernProfile.php` en PHP) vive en
 `crates/java-bridge/src/profile.rs`: `packet_id(protocol, key)` con
@@ -57,9 +58,9 @@ alias (`position_look` → `sb_position_look`, `player_info_update` →
   `spawn_entity` va como `lpVec3` en medio; en 769/770 como
   `vec3i16` final.
 - `player_entity_type`: 147 (769), 148 (770), 151 (773),
-  155 (774/775).
+  155 (774/775), 159 (777).
 - `heightmaps_as_nbt` y `palette_data_has_length`: solo 769.
-- `sections_have_fluid_count`: solo 775 (ver «Agua y `fluidCount`»).
+- `sections_have_fluid_count`: 775+ (ver «Agua y `fluidCount`»).
 
 La marca que ve el cliente en F3 (`Server:`) es
 `profile::BRAND = "PocketMine"` con canal `minecraft:brand`. No es
@@ -106,7 +107,7 @@ La lista de jugadores que ve un observador Java se mantiene con
 `JavaSession::sync_tab` (diff entre `targets` y `tab_listed`) y
 `server::tick_tab`:
 
-- **Modernos (769–775)**: `player_info_update` con flags. Añadir
+- **Modernos (769–777)**: `player_info_update` con flags. Añadir
   usa `0x01 | 0x04 | 0x08 | 0x10` (add player + gamemode + listed +
   latency), cambio de gamemode usa solo **`0x04`** (el bitflag
   destacado en tests: `player_info_update_gamemode_bitflag_is_0x04`
@@ -136,9 +137,9 @@ En `begin_configuration` (moderno), el orden importa:
 4. `finish_configuration` y `login_acknowledged`.
 
 Los ids `tags = 0x0d` y `brand = 0x01` son los mismos en
-769/770/773/774/775 (test `modern_ids_spot_checks`).
+769/770/773/774/775/777 (test `modern_ids_spot_checks`).
 
-## Agua y `fluidCount` (775)
+## Agua y `fluidCount` (775+)
 
 26.1 añadió un contador de fluido por sección (`fluidCount`, u16
 big-endian antes de cada sección). El cliente usa `fluidCount > 0`
@@ -205,7 +206,7 @@ Entidades para observadores (`server::entity_targets_for` +
 Vistas: paquetes `spawn_entity` (0x01 en modernos, `lpVec3` en
 773+), `rel_entity_move`, `entity_move_look`, `entity_look`,
 `entity_head_rotation`, `entity_destroy`, `entity_metadata`
-(93 en 769 … 99 en 775, componente Optional tipo 6 + presencia
+(93 en 769 … 99 en 775, 101 en 777, componente Optional tipo 6 + presencia
 `0x01` antes del NBT anónimo) y `entity_teleport` (119/118/123/125).
 
 Entidades que **no** son jugadores (bloques cayendo, animales, mobs,
@@ -217,7 +218,7 @@ de jugadores) para que todos los observadores usen el mismo.
 `spawn_entity.type` es el id de la **registry**
 `minecraft:entity_type`, que cambia en cada versión: lo resuelve
 `java_bridge::entity_ids::entity_type_id` con tablas por protocolo
-(769/770/773/774/775, generadas del `entities.json` de
+(769/770/773/774/775/777, generadas del `entities.json` de
 minecraft-data; `player` = 147/148/151/155/155 coincide con
 `profile::player_entity_type`). Un tipo sin equivalente Java
 (`minecraft:ice_bomb`) o un cliente 340 no recibe el actor.
@@ -380,7 +381,7 @@ cargo test -p java-protocol
   `/tp` +64, nombre duplicado, protocolo erróneo, desconexión).
 - `crates/java-bridge/tests/modern_test.rs` — puerto de
   `modern_test.php` en alcance listener: status/login/
-  configuration/join_game/chunks en 769–775, `player_info_update`
+  configuration/join_game/chunks en 769–777, `player_info_update`
   `0x04`, `spawn_entity` `lpVec3`, `entity_metadata` Optional,
   `update_time` por versión. El **contenido** de chunks no se
   aserta a propósito (ámbito `ModernChunk`).

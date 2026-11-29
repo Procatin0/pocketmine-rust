@@ -10,6 +10,12 @@ members = [
     "crates/java-protocol",
     "crates/java-bridge",
     "crates/bds-probe",
+    # Horizon's canonical Java worldgen, vendored verbatim (LGPL-3.0-or-later).
+    "vendor/horizon/crates/horizon-core",
+    "vendor/horizon/crates/horizon-assets",
+    "vendor/horizon/crates/horizon-threads",
+    "vendor/horizon/crates/horizon-guest-stack",
+    "vendor/horizon/crates/horizon-world",
 ]
 
 [workspace.dependencies]

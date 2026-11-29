@@ -90,6 +90,27 @@ impl Event for EntitySpawnEvent {
     fn apply_json(&mut self, value: &Value) {
         apply_entity(&mut self.entity, value, "entity");
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(2);
+        w.write_str("entity");
+        w.write_serde(&self.entity)?;
+        w.write_map_entry("cancelled", |w| w.write_bool(false));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "entity" => crate::events::apply_wire_entity(&mut self.entity, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// `pocketmine\event\entity\EntityDespawnEvent` (not cancellable).
@@ -114,6 +135,27 @@ impl Event for EntityDespawnEvent {
 
     fn apply_json(&mut self, value: &Value) {
         apply_entity(&mut self.entity, value, "entity");
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(2);
+        w.write_str("entity");
+        w.write_serde(&self.entity)?;
+        w.write_map_entry("cancelled", |w| w.write_bool(false));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "entity" => crate::events::apply_wire_entity(&mut self.entity, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 
@@ -169,6 +211,33 @@ impl Event for EntityDamageEvent {
         apply_f32(&mut self.base_damage, value, "base_damage");
         apply_f32(&mut self.base_damage, value, "final_damage");
         apply_cancelled(&mut self.cancelled, value);
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(5);
+        w.write_str("entity");
+        w.write_serde(&self.entity)?;
+        w.write_map_entry("cause", |w| w.write_i32(self.cause));
+        w.write_map_entry("base_damage", |w| w.write_f32(self.base_damage));
+        w.write_map_entry("final_damage", |w| w.write_f32(self.base_damage));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "entity" => crate::events::apply_wire_entity(&mut self.entity, r),
+            "cause" => crate::events::apply_wire_i32(&mut self.cause, r),
+            "base_damage" | "final_damage" => crate::events::apply_wire_f32(&mut self.base_damage, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 
@@ -228,6 +297,36 @@ impl Event for EntityDamageByEntityEvent {
         apply_f32(&mut self.base_damage, value, "base_damage");
         apply_f32(&mut self.base_damage, value, "final_damage");
         apply_cancelled(&mut self.cancelled, value);
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(6);
+        w.write_str("entity");
+        w.write_serde(&self.entity)?;
+        w.write_str("damager");
+        w.write_serde(&self.damager)?;
+        w.write_map_entry("cause", |w| w.write_i32(self.cause));
+        w.write_map_entry("base_damage", |w| w.write_f32(self.base_damage));
+        w.write_map_entry("final_damage", |w| w.write_f32(self.base_damage));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "entity" => crate::events::apply_wire_entity(&mut self.entity, r),
+            "damager" => crate::events::apply_wire_entity(&mut self.damager, r),
+            "cause" => crate::events::apply_wire_i32(&mut self.cause, r),
+            "base_damage" | "final_damage" => crate::events::apply_wire_f32(&mut self.base_damage, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 
@@ -299,6 +398,39 @@ impl Event for EntityDamageByChildEntityEvent {
         apply_f32(&mut self.base_damage, value, "final_damage");
         apply_cancelled(&mut self.cancelled, value);
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(7);
+        w.write_str("entity");
+        w.write_serde(&self.entity)?;
+        w.write_str("damager");
+        w.write_serde(&self.damager)?;
+        w.write_str("child");
+        w.write_serde(&self.child)?;
+        w.write_map_entry("cause", |w| w.write_i32(self.cause));
+        w.write_map_entry("base_damage", |w| w.write_f32(self.base_damage));
+        w.write_map_entry("final_damage", |w| w.write_f32(self.base_damage));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "entity" => crate::events::apply_wire_entity(&mut self.entity, r),
+            "damager" => crate::events::apply_wire_entity(&mut self.damager, r),
+            "child" => crate::events::apply_wire_entity(&mut self.child, r),
+            "cause" => crate::events::apply_wire_i32(&mut self.cause, r),
+            "base_damage" | "final_damage" => crate::events::apply_wire_f32(&mut self.base_damage, r),
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// `pocketmine\event\entity\EntityDeathEvent` (not cancellable in PM).
@@ -335,14 +467,49 @@ impl Event for EntityDeathEvent {
             self.drops = drops.clone();
         }
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(4);
+        w.write_str("entity");
+        w.write_serde(&self.entity)?;
+        w.write_str("drops");
+        w.write_serde(&self.drops)?;
+        w.write_map_entry("xp", |w| w.write_i32(self.xp));
+        w.write_map_entry("cancelled", |w| w.write_bool(false));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "entity" => crate::events::apply_wire_entity(&mut self.entity, r),
+            "xp" => crate::events::apply_wire_i32(&mut self.xp, r),
+            "drops" => {
+                if !r.is_next_null()? {
+                    self.drops = r.deserialize()?;
+                }
+                Ok(())
+            }
+            _ => r.skip_value().map_err(Into::into),
+        })
+    }
 }
 
 /// A block inside an explosion's blast radius (`EntityExplodeEvent::getBlockList()`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AffectedBlock {
+    #[serde(default)]
     pub x: i32,
+    #[serde(default)]
     pub y: i32,
+    #[serde(default)]
     pub z: i32,
+    #[serde(default)]
     pub block_id: u32,
 }
 
@@ -458,6 +625,55 @@ impl Event for EntityExplodeEvent {
         if let Some(cancelled) = value.get("cancelled").and_then(Value::as_bool) {
             self.cancelled = cancelled;
         }
+    }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(8);
+        w.write_str("entity");
+        w.write_serde(&self.entity)?;
+        w.write_map_entry("world", |w| w.write_str(&self.world));
+        w.write_map_entry("x", |w| w.write_f64(self.x));
+        w.write_map_entry("y", |w| w.write_f64(self.y));
+        w.write_map_entry("z", |w| w.write_f64(self.z));
+        w.write_map_entry("yield", |w| w.write_f64(self.yield_pct));
+        w.write_map_entry("blocks", |w| {
+            w.write_array_header(self.blocks.len());
+            for (idx, block) in self.blocks.iter().enumerate() {
+                w.write_usize(idx);
+                w.write_array_header(4);
+                w.write_map_entry("x", |w| w.write_i32(block.x));
+                w.write_map_entry("y", |w| w.write_i32(block.y));
+                w.write_map_entry("z", |w| w.write_i32(block.z));
+                w.write_map_entry("block_id", |w| w.write_u32(block.block_id));
+            }
+        });
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| match key {
+            "entity" => crate::events::apply_wire_entity(&mut self.entity, r),
+            "world" => crate::events::apply_wire_string(&mut self.world, r),
+            "x" => crate::events::apply_wire_f64(&mut self.x, r),
+            "y" => crate::events::apply_wire_f64(&mut self.y, r),
+            "z" => crate::events::apply_wire_f64(&mut self.z, r),
+            "yield" => crate::events::apply_wire_f64(&mut self.yield_pct, r),
+            "blocks" => {
+                if !r.is_next_null()? {
+                    self.blocks = r.deserialize()?;
+                }
+                Ok(())
+            }
+            "cancelled" => crate::events::apply_wire_bool(&mut self.cancelled, r),
+            _ => r.skip_value().map_err(Into::into),
+        })
     }
 }
 

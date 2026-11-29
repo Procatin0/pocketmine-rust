@@ -354,6 +354,51 @@ impl RedstoneState {
         }
     }
 
+    /// Returns all non-empty containers residing within `(chunk_x, chunk_z)`.
+    pub fn containers_in_chunk(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Vec<((i32, i32, i32), Vec<ItemStack>)> {
+        let containers = self.containers.lock();
+        let mut out: Vec<((i32, i32, i32), Vec<ItemStack>)> = containers
+            .iter()
+            .filter(|(&(x, _, z), slots)| {
+                (x >> 4, z >> 4) == (chunk_x, chunk_z) && !slots.iter().all(ItemStack::is_empty)
+            })
+            .map(|(&pos, slots)| (pos, slots.clone()))
+            .collect();
+        out.sort_unstable_by_key(|(pos, _)| *pos);
+        out
+    }
+
+    /// Returns a snapshot of every non-empty container currently in memory.
+    pub fn all_containers_snapshot(&self) -> Vec<((i32, i32, i32), Vec<ItemStack>)> {
+        let containers = self.containers.lock();
+        let mut out: Vec<((i32, i32, i32), Vec<ItemStack>)> = containers
+            .iter()
+            .filter(|(_, slots)| !slots.iter().all(ItemStack::is_empty))
+            .map(|(&pos, slots)| (pos, slots.clone()))
+            .collect();
+        out.sort_unstable_by_key(|(pos, _)| *pos);
+        out
+    }
+
+    /// Restores container slots at `pos` from disk only if no live entry exists yet.
+    pub fn restore_container_if_absent(&self, pos: (i32, i32, i32), slots: Vec<ItemStack>) {
+        if slots.iter().all(ItemStack::is_empty) {
+            return;
+        }
+        self.containers.lock().entry(pos).or_insert(slots);
+    }
+
+    /// Evicts all container inventories belonging to `(chunk_x, chunk_z)` from memory.
+    pub fn clear_containers_in_chunk(&self, chunk_x: i32, chunk_z: i32) {
+        self.containers
+            .lock()
+            .retain(|&(x, _, z), _| (x >> 4, z >> 4) != (chunk_x, chunk_z));
+    }
+
     /// Positions waiting for a block update (tests).
     pub fn pending_updates(&self) -> usize {
         self.queue.lock().pending.len()
@@ -1602,7 +1647,10 @@ pub fn drop_contents(world: &WorldState, pos: Pos, block_id: u32, owner: &str) {
     let Some(name) = block_states::state_name(block_id) else {
         return;
     };
-    if !is_dispenser_name(name) {
+    let Some(kind) = block_states::ContainerKind::from_block_name(name) else {
+        return;
+    };
+    if kind == block_states::ContainerKind::EnderChest {
         return;
     }
     let slots = world.redstone.container(pos);
@@ -2293,7 +2341,7 @@ mod drop_tests {
 
         let broken = world.block_at(0, 4, 0);
         assert!(world.set_block(0, 4, 0, AIR));
-        world.drop_block_item(0, 4, 0, broken, "Steve");
+        world.drop_block_item(0, 4, 0, broken, &crate::block_info::BreakTool::HAND, "Steve");
 
         let mut expected = vec![
             (item("minecraft:arrow", 5).network_id, 5),
@@ -2322,7 +2370,7 @@ mod drop_tests {
         for (x, z) in [(0, 0), (2, 0)] {
             let broken = world.block_at(x, 4, z);
             assert!(world.set_block(x, 4, z, AIR));
-            world.drop_block_item(x, 4, z, broken, "Steve");
+            world.drop_block_item(x, 4, z, broken, &crate::block_info::BreakTool::HAND, "Steve");
         }
 
         let mut expected = vec![
@@ -2342,7 +2390,7 @@ mod drop_tests {
         world.set_block(0, 4, 0, facing(network("dispenser"), 1));
         let broken = world.block_at(0, 4, 0);
         assert!(world.set_block(0, 4, 0, AIR));
-        world.drop_block_item(0, 4, 0, broken, "Steve");
+        world.drop_block_item(0, 4, 0, broken, &crate::block_info::BreakTool::HAND, "Steve");
         assert_eq!(
             dropped(&world),
             vec![(item("minecraft:dispenser", 1).network_id, 1)]

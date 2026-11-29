@@ -1,5 +1,4 @@
 use parking_lot::RwLock;
-use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -553,13 +552,7 @@ impl PluginManager {
             && self.has_listeners(event.name())
         {
             let ipc_started = std::time::Instant::now();
-            let response = self.php_worker.request_sync(
-                "dispatch_event",
-                json!({
-                    "event": event.name(),
-                    "data": event.to_json()
-                }),
-            );
+            let response = self.php_worker.dispatch_event_request_sync(event);
             let ipc_elapsed = ipc_started.elapsed();
             // The round-trip runs on the caller's (packet or tick) thread, so a
             // slow event is server lag: name it here, where the event is known.
@@ -580,8 +573,8 @@ impl PluginManager {
                             response.message
                         );
                     } else {
-                        if let Some(value) = &response.event {
-                            event.apply_json(value);
+                        if let Err(error) = response.apply_event(event) {
+                            warn!("Failed to apply PHP event '{}': {}", event.name(), error);
                         }
                         if response.cancelled && event.is_cancellable() {
                             event.set_cancelled(true);
@@ -614,14 +607,9 @@ impl PluginManager {
         if self.php_worker.is_shutting_down() || !self.php_worker.is_available() {
             return Ok(Vec::new());
         }
-        let response = self.php_worker.request_sync(
-            "form_response",
-            json!({
-                "player": player,
-                "form_id": form_id,
-                "data": data
-            }),
-        )?;
+        let response = self
+            .php_worker
+            .dispatch_form_response_sync(player, form_id, data.as_deref())?;
         if response.status != "ok" {
             warn!(
                 "PHP form_response for '{}' (form {}) returned status '{}': {:?}",
@@ -691,14 +679,9 @@ impl PluginManager {
             return Ok(None);
         };
 
-        let response = self.php_worker.request_sync(
-            "execute_command",
-            json!({
-                "sender": sender_to_json(sender),
-                "command": command,
-                "args": args
-            }),
-        )?;
+        let response = self
+            .php_worker
+            .execute_command_sync(sender, &command, &args)?;
 
         if response.status != "ok" {
             warn!(
@@ -739,9 +722,7 @@ impl PluginManager {
             return Ok(Vec::new());
         }
 
-        let response = self
-            .php_worker
-            .request_sync("tick", json!({ "tick": tick }))?;
+        let response = self.php_worker.tick_sync(tick)?;
 
         if response.status != "ok" {
             warn!(
@@ -764,7 +745,7 @@ impl PluginManager {
     /// Asks the PHP runtime to stop all background worker threads (`ThreadManager::stopAll`).
     pub fn stop_threads_sync(&self) {
         if self.php_worker.is_available() {
-            let _ = self.php_worker.request_sync("stop_threads", serde_json::json!({}));
+            let _ = self.php_worker.stop_threads_sync();
         }
     }
 
@@ -818,10 +799,7 @@ impl PluginManager {
             return Vec::new();
         }
 
-        match self
-            .php_worker
-            .request_sync("discover_plugins", json!({ "dir": path.to_string_lossy() }))
-        {
+        match self.php_worker.discover_plugins_sync(&path.to_string_lossy()) {
             Ok(response) if response.status == "ok" => response.plugins,
             Ok(response) => {
                 debug!(
@@ -1140,26 +1118,6 @@ fn split_command_line(command_line: &str) -> Option<(String, Vec<String>)> {
     }
     let raw_args: Vec<String> = parts.map(str::to_string).collect();
     Some((command, crate::command::merge_selector_tokens(&raw_args)))
-}
-
-fn sender_to_json(sender: &CommandSender) -> serde_json::Value {
-    match sender {
-        CommandSender::Console => json!({
-            "type": "console",
-            "name": "CONSOLE"
-        }),
-        CommandSender::Player(player) => {
-            // The PHP side reads the sender fields from the top level. Keep the
-            // nested `player` key as well for forwards compatibility.
-            let mut value = player.to_json();
-            if let Some(object) = value.as_object_mut() {
-                object.insert("type".to_string(), json!("player"));
-                object.insert("name".to_string(), json!(player.name));
-                object.insert("player".to_string(), player.to_json());
-            }
-            value
-        }
-    }
 }
 
 #[cfg(test)]

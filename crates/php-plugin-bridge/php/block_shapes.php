@@ -44,21 +44,7 @@ namespace pocketmine\block {
     use pocketmine\player\Player;
     use pocketmine\world\BlockTransaction;
 
-    // Ensure BlockLegacyMetadata is available for RailConnectionInfo
-    if (!class_exists('pocketmine\\data\\bedrock\\block\\BlockLegacyMetadata', false)) {
-        eval('namespace pocketmine\\data\\bedrock\\block { final class BlockLegacyMetadata {
-            public const RAIL_STRAIGHT_NORTH_SOUTH = 0;
-            public const RAIL_STRAIGHT_EAST_WEST = 1;
-            public const RAIL_ASCENDING_EAST = 2;
-            public const RAIL_ASCENDING_WEST = 3;
-            public const RAIL_ASCENDING_NORTH = 4;
-            public const RAIL_ASCENDING_SOUTH = 5;
-            public const RAIL_CURVE_SOUTHEAST = 6;
-            public const RAIL_CURVE_SOUTHWEST = 7;
-            public const RAIL_CURVE_NORTHWEST = 8;
-            public const RAIL_CURVE_NORTHEAST = 9;
-        } }');
-    }
+    // BlockLegacyMetadata ahora se declara en data_compat.php (puerto real de PM5).
 
     // Ensure pocketmine\math\Position alias exists for FallableTrait compatibility
     if (!class_exists('pocketmine\\math\\Position', false) && class_exists('pocketmine\\world\\Position', false)) {

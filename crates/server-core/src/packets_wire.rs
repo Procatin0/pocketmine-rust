@@ -66,6 +66,17 @@ pub fn container_close_wire(window_id: u8, container_type: u8, server_initiated:
     writer.into_bytes().to_vec()
 }
 
+/// `ContainerSetDataPacket` (0x33): integer property update for open furnace
+/// or brewing-stand screens.
+pub fn container_set_data_wire(window_id: u8, property: i32, value: i32) -> Vec<u8> {
+    use bedrock_protocol::packets::container_set_data::ContainerSetDataPacket;
+
+    let mut writer = Writer::new();
+    writer.write_var_u32(ContainerSetDataPacket::PACKET_ID);
+    ContainerSetDataPacket::new(window_id, property, value).encode_payload(&mut writer);
+    writer.into_bytes().to_vec()
+}
+
 /// `ItemStackResponsePacket` (0x94): one entry per request id.
 pub fn item_stack_response_wire(
     entry: &bedrock_protocol::packets::item_stack_response::ItemStackResponseEntry,

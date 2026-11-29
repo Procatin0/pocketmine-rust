@@ -144,36 +144,39 @@ pub fn angle_byte(degrees: f32) -> i8 {
 
 /// `player_info_update` packet id per protocol
 /// (`ModernProfile::id('player_info_update')`, verified in
-/// `modern_test.php`): 769=64, 770=63, 773=68, 774=68, 775=70.
+/// `modern_test.php`): 769=64, 770=63, 773=68, 774=68, 775=70, 777=71.
 pub fn player_info_update_packet_id(protocol: u32) -> Option<u32> {
     match protocol {
         769 => Some(64),
         770 => Some(63),
         773 | 774 => Some(68),
         775 => Some(70),
+        777 => Some(71),
         _ => None,
     }
 }
 
 /// `game_state_change` packet id per protocol (verified in
-/// `modern_test.php`): 769=35, 770=34, 773/774/775=38.
+/// `modern_test.php`): 769=35, 770=34, 773/774/775=38, 777=39.
 pub fn game_state_change_packet_id(protocol: u32) -> Option<u32> {
     match protocol {
         769 => Some(35),
         770 => Some(34),
         773 | 774 | 775 => Some(38),
+        777 => Some(39),
         _ => None,
     }
 }
 
 /// `abilities` packet id per protocol (verified in
-/// `modern_test.php`): 769=58, 770=57, 773/774=62, 775=64.
+/// `modern_test.php`): 769=58, 770=57, 773/774=62, 775=64, 777=65.
 pub fn abilities_packet_id(protocol: u32) -> Option<u32> {
     match protocol {
         769 => Some(58),
         770 => Some(57),
         773 | 774 => Some(62),
         775 => Some(64),
+        777 => Some(65),
         _ => None,
     }
 }
@@ -182,26 +185,28 @@ pub fn abilities_packet_id(protocol: u32) -> Option<u32> {
 /// the legacy `player_info` alias for the add path
 /// (`ModernProfile` maps `player_info` -> `player_info_update`);
 /// removals go on `player_remove`.
-/// 769=37, 770=36, 773=40, 774=40, 775=41 (minecraft-data).
+/// 769=37, 770=36, 773=40, 774=40, 775=41 (minecraft-data), 777=70.
 pub fn player_remove_packet_id(protocol: u32) -> Option<u32> {
     match protocol {
         769 => Some(37),
         770 => Some(36),
         773 | 774 => Some(40),
         775 => Some(41),
+        777 => Some(70),
         _ => None,
     }
 }
 
 /// `update_time` packet id per protocol (`packet_update_time` in
 /// minecraft-data, verified in `modern_test.php`): 769=107,
-/// 770=106, 773/774=111, 775=113.
+/// 770=106, 773/774=111, 775=113, 777=115.
 pub fn update_time_packet_id(protocol: u32) -> Option<u32> {
     match protocol {
         769 => Some(107),
         770 => Some(106),
         773 | 774 => Some(111),
         775 => Some(113),
+        777 => Some(115),
         _ => None,
     }
 }
@@ -384,6 +389,11 @@ pub fn encode_player_remove_batch(uuids: &[[u8; 16]]) -> Vec<u8> {
     out
 }
 
+/// Shortest signed angular difference magnitude in degrees (`[0, 180]`).
+pub fn angle_diff(a: f64, b: f64) -> f64 {
+    ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs()
+}
+
 /// Port of `JavaServer::posDiffers`: position diverges past
 /// `0.001`, yaw/pitch past `0.01` — the walking noise floor.
 /// `last_sent` is `[x, y, z, yaw_java, pitch_java]`.
@@ -391,8 +401,8 @@ pub fn pos_differs(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, last_sent: [f64
     (x - last_sent[0]).abs() > 0.001
         || (y - last_sent[1]).abs() > 0.001
         || (z - last_sent[2]).abs() > 0.001
-        || (yaw - last_sent[3]).abs() > 0.01
-        || (pitch - last_sent[4]).abs() > 0.01
+        || angle_diff(yaw, last_sent[3]) > 0.01
+        || angle_diff(pitch, last_sent[4]) > 0.01
 }
 
 /// Where a teleport should land, decided by `syncTeleport`: the
@@ -478,7 +488,8 @@ pub struct EntityPose {
 
 pub fn classify_entity_move(prev: EntityPose, next: EntityPose) -> EntityMove {
     let dist = (next.x - prev.x).abs() + (next.y - prev.y).abs() + (next.z - prev.z).abs();
-    let rot_changed = (next.yaw - prev.yaw).abs() > 0.01 || (next.pitch - prev.pitch).abs() > 0.01;
+    let rot_changed =
+        angle_diff(next.yaw, prev.yaw) > 0.01 || angle_diff(next.pitch, prev.pitch) > 0.01;
     if dist > 8.0 {
         return EntityMove::Teleport;
     }
@@ -540,15 +551,20 @@ mod tests {
         assert_eq!(player_info_update_packet_id(773), Some(68));
         assert_eq!(player_info_update_packet_id(774), Some(68));
         assert_eq!(player_info_update_packet_id(775), Some(70));
+        assert_eq!(player_info_update_packet_id(777), Some(71));
         assert_eq!(game_state_change_packet_id(769), Some(35));
         assert_eq!(game_state_change_packet_id(775), Some(38));
+        assert_eq!(game_state_change_packet_id(777), Some(39));
         assert_eq!(abilities_packet_id(769), Some(58));
         assert_eq!(abilities_packet_id(775), Some(64));
+        assert_eq!(abilities_packet_id(777), Some(65));
+        assert_eq!(player_remove_packet_id(777), Some(70));
         assert_eq!(update_time_packet_id(769), Some(107));
         assert_eq!(update_time_packet_id(770), Some(106));
         assert_eq!(update_time_packet_id(773), Some(111));
         assert_eq!(update_time_packet_id(774), Some(111));
         assert_eq!(update_time_packet_id(775), Some(113));
+        assert_eq!(update_time_packet_id(777), Some(115));
         assert_eq!(update_time_packet_id(340), None);
     }
 
@@ -570,6 +586,7 @@ mod tests {
         assert_eq!(modern[9], 0);
         let rate_frozen = encode_update_time_payload(775, 0, 6000, false);
         assert_eq!(&rate_frozen[13..17], &0.0f32.to_be_bytes());
+        assert_eq!(encode_update_time_payload(777, 0, 6000, true), modern);
     }
 
     #[test]
@@ -713,5 +730,23 @@ mod tests {
         assert_eq!(angle_byte(90.0), 64);
         assert_eq!(angle_byte(180.0), -128);
         assert_eq!(angle_byte(-90.0), -64);
+    }
+
+    #[test]
+    fn pos_differs_handles_wrapped_yaw_and_pitch() {
+        // Equivalent wrapped angles (-180 vs +180, 190 vs -170, 405 vs 45)
+        // must not trigger a false teleport discrepancy.
+        let last = [10.0, 64.0, 10.0, 180.0, 0.0];
+        assert!(!pos_differs(10.0, 64.0, 10.0, -180.0, 0.0, last));
+        assert!(!pos_differs(10.0, 64.0, 10.0, 540.0, 360.0, last));
+        assert!(!pos_differs(
+            10.0,
+            64.0,
+            10.0,
+            -179.995,
+            0.0,
+            [10.0, 64.0, 10.0, 179.998, 0.0]
+        ));
+        assert!(pos_differs(10.0, 64.0, 10.0, -170.0, 0.0, last));
     }
 }

@@ -86,6 +86,17 @@ pub const ENTITY_TYPES: &[EntityType] = &[
     EntityType::object("minecraft:falling_block", 0.98, 0.98),
     EntityType::object("minecraft:xp_orb", 0.25, 0.25),
     EntityType::object("minecraft:tnt", 0.98, 0.98),
+    EntityType {
+        id: "minecraft:fireworks_rocket",
+        height: 0.25,
+        width: 0.25,
+        max_health: 0.0,
+        gravity: 0.0,
+        drag: 0.0,
+        drag_before_gravity: false,
+        is_mob: false,
+        xp: 0,
+    },
     // ---- projectiles (`src/entity/projectile/*.php`) ----------------
     EntityType::projectile("minecraft:arrow", 0.05),
     EntityType::projectile("minecraft:snowball", 0.03),

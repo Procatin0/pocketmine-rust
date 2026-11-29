@@ -230,18 +230,29 @@ pub fn actor_targets_for(
         let block_state = actor.block_network_id.map_or(0, |network_id| {
             hooks.modern_block_state(network_id, observer.protocol)
         });
+        let item = actor.item.as_ref().and_then(|v| {
+            hooks
+                .java_item_id(observer.protocol, &v.name)
+                .map(|id| (id, v.count.max(1)))
+        });
         targets.push(ActorTarget {
             runtime_id: actor.runtime_id,
             entity: hooks.actor_entity_id(actor.runtime_id),
             entity_type,
+            is_item: actor.type_id == "minecraft:item",
             x: actor.x,
             y: actor.y,
             z: actor.z,
+            vx: actor.vx,
+            vy: actor.vy,
+            vz: actor.vz,
+            on_ground: actor.on_ground,
             yaw: wire::bedrock_yaw_to_java(actor.yaw),
             pitch: wire::bedrock_pitch_to_java(actor.pitch),
             head_yaw: wire::bedrock_yaw_to_java(actor.head_yaw),
             name_tag: actor.name_tag.clone(),
             block_state,
+            item,
         });
     }
     targets
@@ -261,7 +272,7 @@ pub fn entity_id_for(hooks: &dyn ServerHooks, name: &str) -> i32 {
 
 pub struct JavaServer {
     hooks: Arc<dyn ServerHooks>,
-    sessions: Mutex<HashMap<u64, JavaSession>>,
+    sessions: Mutex<HashMap<u64, Arc<Mutex<JavaSession>>>>,
     next_session_id: AtomicU64,
     entity_ids: Mutex<HashMap<String, i32>>,
     next_entity_id: Mutex<i32>,
@@ -306,11 +317,8 @@ impl JavaServer {
     }
 
     pub fn is_playing(&self, session_id: u64) -> bool {
-        self.sessions
-            .lock()
-            .get(&session_id)
-            .map(|s| s.is_playing())
-            .unwrap_or(false)
+        let session = self.sessions.lock().get(&session_id).cloned();
+        session.map(|s| s.lock().is_playing()).unwrap_or(false)
     }
 
     /// Allocating entity id (`JavaServer::entityIdFor`).
@@ -330,12 +338,22 @@ impl JavaServer {
     /// Insert a session (Tokio accept loop + tests). Returns its id.
     pub fn add_session(&self, peer: SocketAddr) -> u64 {
         let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
-        self.sessions.lock().insert(id, JavaSession::new(id, peer));
+        self.sessions
+            .lock()
+            .insert(id, Arc::new(Mutex::new(JavaSession::new(id, peer))));
         id
     }
 
     pub fn remove_session(&self, session_id: u64) -> Option<JavaSession> {
-        self.sessions.lock().remove(&session_id)
+        self.sessions
+            .lock()
+            .remove(&session_id)
+            .and_then(Arc::into_inner)
+            .map(Mutex::into_inner)
+    }
+
+    fn snapshot_sessions(&self) -> Vec<Arc<Mutex<JavaSession>>> {
+        self.sessions.lock().values().cloned().collect()
     }
 
     /// One Java tick with the central clock's tick number.
@@ -377,33 +395,29 @@ impl JavaServer {
         // `run_arc` runs no interval of its own.
         // `streamChunks` consumes the background-warmed payload cache,
         // so a warm tick never pays generation at all.
-        // One map lock for the phase gate and the id list: `any_playing()`
-        // locked and scanned the whole map four times per tick. The per-session
-        // ticks still drop the map lock between sessions (see above), so a slow
-        // session cannot starve another connection task.
-        let (ids, playing) = {
-            let sessions = self.sessions.lock();
-            if sessions.is_empty() {
-                return;
-            }
-            (
-                sessions.keys().copied().collect::<Vec<u64>>(),
-                sessions.values().any(|session| session.is_playing()),
-            )
-        };
-        for id in ids {
-            if let Some(session) = self.sessions.lock().get_mut(&id) {
-                session.tick(self.hooks.as_ref(), Some(deadline));
-            }
+        // One map lock snapshot: `sessions` contains `Arc<Mutex<JavaSession>>`,
+        // so ticking one session never blocks other connection tasks or map
+        // reads.
+        let sessions = self.snapshot_sessions();
+        if sessions.is_empty() {
+            return;
+        }
+        let playing = sessions.iter().any(|session| session.lock().is_playing());
+        for session in &sessions {
+            session.lock().tick(self.hooks.as_ref(), Some(deadline));
         }
         let after_sessions = Instant::now();
         self.tick_tab(playing);
         let after_tab = Instant::now();
         if Instant::now() <= deadline {
             self.tick_time_sync(playing);
-            if tick_count.is_multiple_of(ENTITY_SYNC_INTERVAL_TICKS) {
-                self.tick_entities(playing);
-            }
+        }
+        // Keep entity positions and block edits moving even when a cold
+        // chunk-streaming pass exhausts the 10 ms budget: otherwise a slow
+        // chunk build skips `tick_entities` and freezes Bedrock players at
+        // stale coordinates on Java viewers.
+        if tick_count.is_multiple_of(ENTITY_SYNC_INTERVAL_TICKS) {
+            self.tick_entities(playing);
         }
         // `tick_block_changes` (Bedrock -> Java block sync) is a bounded
         // queue drain (512 entries max), so it must not depend on the
@@ -415,6 +429,10 @@ impl JavaServer {
         if tick_count.is_multiple_of(BLOCK_CHANGES_INTERVAL_TICKS) {
             self.tick_block_changes(playing);
         }
+        // Wake socket flush tasks immediately after each 50 ms server tick so
+        // entity motion and block deltas do not wait on the 20 ms fallback
+        // timer (40/60 ms aliasing jitter).
+        self.flush_tick.notify_waiters();
         let elapsed = started.elapsed();
         if elapsed > Duration::from_millis(10) {
             // Phase profile: sessions = streamChunks/keepAlive/position
@@ -449,15 +467,15 @@ impl JavaServer {
     /// The chunk prefetch (main.rs) warms converted payloads only for
     /// these — warming all five modern protocols per column cost
     /// ~5x the conversion CPU and thrashed the shared FIFO payload
-    /// cache (512 entries) during the initial load.
+    /// cache during the initial load.
     pub fn active_protocols(&self) -> Vec<i32> {
         let mut protocols: Vec<i32> = self
-            .sessions
-            .lock()
-            .values()
-            .filter(|s| s.is_playing())
-            .map(|s| s.protocol)
-            .filter(|p| *p != 0)
+            .snapshot_sessions()
+            .into_iter()
+            .filter_map(|s| {
+                let s = s.lock();
+                (s.is_playing() && s.protocol != 0).then_some(s.protocol)
+            })
             .collect();
         protocols.sort_unstable();
         protocols.dedup();
@@ -484,8 +502,8 @@ impl JavaServer {
                 )
             })
             .collect();
-        for session in self.sessions.lock().values_mut() {
-            session.sync_tab_normalized(&normalized);
+        for session in self.snapshot_sessions() {
+            session.lock().sync_tab_normalized(&normalized);
         }
     }
 
@@ -496,14 +514,14 @@ impl JavaServer {
         // Deduplicated once per tick instead of once per observer.
         let snapshots = dedup_snapshots(&self.hooks.snapshots());
         let actors = self.hooks.actor_snapshots();
-        let mut sessions = self.sessions.lock();
-        for session in sessions.values_mut() {
+        for session in self.snapshot_sessions() {
+            let mut session = session.lock();
             if !session.is_playing() {
                 continue;
             }
-            let targets = entity_targets_for(self.hooks.as_ref(), session, &snapshots);
+            let targets = entity_targets_for(self.hooks.as_ref(), &session, &snapshots);
             session.sync_entities(self.hooks.as_ref(), &targets);
-            let actor_targets = actor_targets_for(self.hooks.as_ref(), session, &actors);
+            let actor_targets = actor_targets_for(self.hooks.as_ref(), &session, &actors);
             session.sync_actors(&actor_targets);
         }
     }
@@ -529,8 +547,8 @@ impl JavaServer {
         if last.is_some() && !jumped && !running_changed && *since < TIME_SYNC_INTERVAL_TICKS {
             return;
         }
-        for session in self.sessions.lock().values_mut() {
-            session.send_time(world_age, time, running);
+        for session in self.snapshot_sessions() {
+            session.lock().send_time(world_age, time, running);
         }
         *self.last_broadcast_time.lock() = Some(time);
         *self.last_broadcast_time_running.lock() = Some(running);
@@ -570,7 +588,8 @@ impl JavaServer {
 
     /// Send a chat line to every Java client in play (`broadcastChat`).
     pub fn broadcast_chat(&self, line: &str) {
-        for session in self.sessions.lock().values_mut() {
+        for session in self.snapshot_sessions() {
+            let mut session = session.lock();
             if session.is_playing() {
                 session.send_chat(line);
             }
@@ -621,8 +640,12 @@ impl JavaServer {
         // The world-event state depends only on (protocol, prev_id): resolve it
         // once per protocol instead of once per recipient.
         let mut prev_states: HashMap<i32, i32> = HashMap::new();
-        for session in self.sessions.lock().values_mut() {
+        for session in self.snapshot_sessions() {
+            let mut session = session.lock();
             if session.is_playing() && session.has_sent_chunk(cx, cz) {
+                if is_break && session.consume_local_break(x, y, z) {
+                    continue;
+                }
                 session.send_block_change(self.hooks.as_ref(), x, y, z, kind, network_id);
                 if is_break {
                     let protocol = session.protocol;
@@ -670,35 +693,49 @@ impl JavaServer {
 
     /// Names of Java players currently in play (`javaPlayerNames`).
     pub fn java_player_names(&self) -> Vec<String> {
-        self.sessions
-            .lock()
-            .values()
-            .filter(|s| s.is_playing())
-            .filter_map(|s| s.username.clone())
+        self.snapshot_sessions()
+            .into_iter()
+            .filter_map(|s| {
+                let s = s.lock();
+                if s.is_playing() {
+                    s.username.clone()
+                } else {
+                    None
+                }
+            })
             .collect()
+    }
+
+    fn on_disconnect_parts(&self, session_id: u64, username: Option<&str>, active: bool) {
+        let Some(name) = username else {
+            return;
+        };
+        if !active {
+            return;
+        }
+        let still_playing = self.snapshot_sessions().into_iter().any(|other| {
+            let other = other.lock();
+            other.session_id != session_id
+                && other.is_playing()
+                && other
+                    .username
+                    .as_deref()
+                    .map(|n| n.eq_ignore_ascii_case(name))
+                    .unwrap_or(false)
+        });
+        if !still_playing {
+            self.hooks.leave_api(name);
+        }
     }
 
     /// Cleanup after a TCP disconnect (`onDisconnect`): leave the API
     /// unless another Java session with the same name is still playing.
     pub fn on_disconnect(&self, session: &JavaSession) {
-        let Some(name) = session.username.clone() else {
-            return;
-        };
-        if !session.api_joined && !session.is_playing() {
-            return;
-        }
-        let still_playing = self.sessions.lock().values().any(|other| {
-            other.session_id != session.session_id
-                && other.is_playing()
-                && other
-                    .username
-                    .as_deref()
-                    .map(|n| n.eq_ignore_ascii_case(&name))
-                    .unwrap_or(false)
-        });
-        if !still_playing {
-            self.hooks.leave_api(&name);
-        }
+        self.on_disconnect_parts(
+            session.session_id,
+            session.username.as_deref(),
+            session.api_joined || session.is_playing(),
+        );
     }
 
     /// Serve one accepted TCP stream until it closes.
@@ -724,11 +761,12 @@ impl JavaServer {
                     match result {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            let session = self.sessions.lock().get(&session_id).cloned();
+                            let Some(session) = session else {
+                                break;
+                            };
                             let alive = {
-                                let mut sessions = self.sessions.lock();
-                                let Some(session) = sessions.get_mut(&session_id) else {
-                                    break;
-                                };
+                                let mut session = session.lock();
                                 let alive = session.poll_bytes(self.hooks.as_ref(), &buffer[..n]);
                                 session.take_out_into(&mut out);
                                 alive
@@ -748,11 +786,9 @@ impl JavaServer {
                     // Flush sidecar: drain envelopes queued by the central
                     // tick (chunks, TAB, entities) without a client write.
                     // This is socket flush only — no logical tick runs here.
-                    {
-                        let mut sessions = self.sessions.lock();
-                        if let Some(session) = sessions.get_mut(&session_id) {
-                            session.take_out_into(&mut out);
-                        }
+                    let session = self.sessions.lock().get(&session_id).cloned();
+                    if let Some(session) = session {
+                        session.lock().take_out_into(&mut out);
                     }
                     if !out.is_empty() {
                         if write.write_all(&out).await.is_err() {
@@ -763,8 +799,13 @@ impl JavaServer {
                 }
             }
         }
-        if let Some(session) = self.remove_session(session_id) {
-            self.on_disconnect(&session);
+        let removed = self.sessions.lock().remove(&session_id);
+        if let Some(session) = removed {
+            let (username, active) = {
+                let s = session.lock();
+                (s.username.clone(), s.api_joined || s.is_playing())
+            };
+            self.on_disconnect_parts(session_id, username.as_deref(), active);
         }
     }
 
@@ -799,11 +840,17 @@ impl JavaServer {
 }
 
 /// Names currently reserved by playing Java sessions (test helper).
-pub fn java_names(sessions: &HashMap<u64, JavaSession>) -> HashSet<String> {
+pub fn java_names(sessions: &HashMap<u64, Arc<Mutex<JavaSession>>>) -> HashSet<String> {
     sessions
         .values()
-        .filter(|s| s.is_playing())
-        .filter_map(|s| s.username.clone().map(|n| n.to_lowercase()))
+        .filter_map(|s| {
+            let s = s.lock();
+            if s.is_playing() {
+                s.username.clone().map(|n| n.to_lowercase())
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -946,10 +993,14 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&modern).unwrap();
         assert_eq!(value["version"]["name"], "26.1");
         assert_eq!(value["version"]["protocol"], 775);
+        let p777 = status_json(&hooks, Some(777));
+        let value: serde_json::Value = serde_json::from_str(&p777).unwrap();
+        assert_eq!(value["version"]["name"], "26.3");
+        assert_eq!(value["version"]["protocol"], 777);
         let default_ping = status_json(&hooks, None);
         let value: serde_json::Value = serde_json::from_str(&default_ping).unwrap();
-        assert_eq!(value["version"]["name"], "26.1");
-        assert_eq!(value["version"]["protocol"], 775);
+        assert_eq!(value["version"]["name"], "26.3");
+        assert_eq!(value["version"]["protocol"], 777);
     }
 
     #[test]
@@ -987,8 +1038,8 @@ mod tests {
         let server = JavaServer::new(Arc::clone(&hooks));
         let id = server.add_session("127.0.0.1:1".parse().unwrap());
         {
-            let mut sessions = server.sessions.lock();
-            let session = sessions.get_mut(&id).unwrap();
+            let sessions = server.sessions.lock();
+            let mut session = sessions.get(&id).unwrap().lock();
             session.protocol = 775; // modern
             session.username = Some("Steve".to_string());
             session.playing = true;
@@ -1000,8 +1051,9 @@ mod tests {
         server.tick_at(2);
 
         let out = {
-            let mut sessions = server.sessions.lock();
-            sessions.get_mut(&id).unwrap().take_out()
+            let session = server.sessions.lock().get(&id).unwrap().clone();
+            let mut guard = session.lock();
+            guard.take_out()
         };
         let change_id = profile::packet_id(775, "block_change").unwrap();
         let mut frames = Vec::new();
@@ -1024,9 +1076,100 @@ mod tests {
         // Drained: the next drain tick sends nothing new.
         server.tick_at(4);
         let out = {
-            let mut sessions = server.sessions.lock();
-            sessions.get_mut(&id).unwrap().take_out()
+            let session = server.sessions.lock().get(&id).unwrap().clone();
+            let mut guard = session.lock();
+            guard.take_out()
         };
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn java_break_never_duplicates_world_event_2001_to_breaker() {
+        let hooks: Arc<dyn ServerHooks> = Arc::new(Stub {
+            changes: Mutex::new(vec![]),
+            snapshots: vec![],
+        });
+        let server = JavaServer::new(Arc::clone(&hooks));
+        let breaker_id = server.add_session("127.0.0.1:1".parse().unwrap());
+        let viewer_id = server.add_session("127.0.0.1:2".parse().unwrap());
+        for (sid, name) in [(breaker_id, "Steve"), (viewer_id, "Alex")] {
+            let sessions = server.sessions.lock();
+            let mut session = sessions.get(&sid).unwrap().lock();
+            session.state = crate::session::SessionState::Play;
+            session.protocol = 775;
+            session.username = Some(name.to_string());
+            session.playing = true;
+            session.gamemode = 1; // creative instant break
+            session.sent_chunks.insert((0, 0));
+        }
+
+        // Send C2S block_dig (status=0 creative start break at (2, 64, 3)).
+        let dig_id = profile::packet_id(775, "block_dig").unwrap();
+        let mut payload = wire::varint(0);
+        payload.extend_from_slice(&wire::position(2, 64, 3));
+        payload.push(1);
+        payload.extend_from_slice(&wire::varint(0));
+        let dig_frame = wire::frame(dig_id, &payload);
+        {
+            let breaker = server.sessions.lock().get(&breaker_id).unwrap().clone();
+            assert!(breaker.lock().poll_bytes(hooks.as_ref(), &dig_frame));
+        }
+
+        let decode_frames = |sid: u64| -> Vec<(i32, Vec<u8>)> {
+            let session = server.sessions.lock().get(&sid).unwrap().clone();
+            let out = session.lock().take_out();
+            let mut frames = Vec::new();
+            let mut rest = out.as_slice();
+            while let Some((packet_id, payload, consumed)) = wire::try_split_frame(rest) {
+                frames.push((packet_id, payload));
+                rest = &rest[consumed..];
+            }
+            frames
+        };
+
+        let change_id = profile::packet_id(775, "block_change").unwrap();
+        let world_event_id = profile::packet_id(775, "world_event").unwrap();
+        let is_2001 = |frames: &[(i32, Vec<u8>)]| -> usize {
+            frames
+                .iter()
+                .filter(|(pid, p)| {
+                    *pid == world_event_id
+                        && p.len() >= 4
+                        && i32::from_be_bytes([p[0], p[1], p[2], p[3]]) == 2001
+                })
+                .count()
+        };
+
+        // Immediately on dig: breaker gets 1 air confirmation and NO 2001
+        // (vanilla Java client already plays its own break particles & sound).
+        let breaker_now = decode_frames(breaker_id);
+        assert_eq!(
+            breaker_now.iter().filter(|(pid, _)| *pid == change_id).count(),
+            1
+        );
+        assert_eq!(is_2001(&breaker_now), 0);
+
+        // On the next block-change drain: breaker gets neither an echoed
+        // block_change nor world_event(2001); other Java viewers get both once.
+        server.tick_at(2);
+        let breaker_tick = decode_frames(breaker_id);
+        assert_eq!(
+            breaker_tick.iter().filter(|(pid, _)| *pid == change_id).count(),
+            0
+        );
+        assert_eq!(is_2001(&breaker_tick), 0);
+
+        let viewer_tick = decode_frames(viewer_id);
+        assert_eq!(
+            viewer_tick.iter().filter(|(pid, _)| *pid == change_id).count(),
+            1
+        );
+        assert_eq!(is_2001(&viewer_tick), 1);
+
+        // Independent (Bedrock/server) break reaches BOTH Java players once.
+        assert!(hooks.break_block(5, 64, 6));
+        server.tick_at(4);
+        assert_eq!(is_2001(&decode_frames(breaker_id)), 1);
+        assert_eq!(is_2001(&decode_frames(viewer_id)), 1);
     }
 }

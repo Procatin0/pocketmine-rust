@@ -1,6 +1,6 @@
 # PocketMine-Rust — Matriz de compatibilidad de clases (PM5)
 
-Última revisión: 2026-11-17
+Última revisión: 2026-11-27
 Referencia normativa: `target/axolotl-pm` (PocketMine-MP 5 / axolotl, branch `stable`)
 Alcance: **clases** de PocketMine-MP 5 y su port, en dos planos:
 
@@ -23,6 +23,8 @@ Leyenda: 🟢 completo · 🟡 parcial/stub documentado · 🔴 ausente o descon
 | Nativo | Entidades, bloques con estado, inventario, crafteo, efectos, comandos, permisos, scoreboard y bossbar tienen port real. |
 | API PHP | Chat, comandos, permisos, scheduler, config, NBT, matemáticas, scoreboard, bossbar, entidades, inventario, efectos, encantamientos, formularios y crafteo están conectados al motor. |
 
+**Paridad de clases:** 1540/1540 FQCN de PM5 (100 %), 73 archivos de runtime sincronizados; la cobertura por método es menor (§1).
+
 **Los tres agujeros estructurales de la matriz inicial están cerrados:**
 
 1. **`Entity` PHP ↔ entidades nativas** — fase 1: host calls `entity.*`,
@@ -33,15 +35,13 @@ Leyenda: 🟢 completo · 🟡 parcial/stub documentado · 🔴 ausente o descon
    `ModalFormRequestPacket` (0x64) / `ModalFormResponsePacket` (0x65) y
    `Form::handleResponse()` por IPC.
 
-**Hueco transversal que queda:** el PHP declara **48** clases `*Event` y Rust
-despacha **27**. Entidad completa (`EntitySpawnEvent`, `EntityDamageEvent`,
-`EntityDamageByEntityEvent`, `EntityDamageByChildEntityEvent`,
-`EntityDeathEvent`, `EntityDespawnEvent`, `EntityExplodeEvent`), mundo
-(`WorldSaveEvent`, `SpawnChangeEvent`, `WorldDifficultyChangeEvent`,
-`ChunkLoadEvent`, `WorldSoundEvent`, `WorldParticleEvent`) y bloque con
-mecánica real (`BlockSpreadEvent`, `BlockFormEvent`) ya se disparan; siguen sin
-emisión los de bloque sin mecánica o sin cancelación previa
-(`BlockGrowEvent`, `LeavesDecayEvent`, `BlockBurnEvent`, ...), ver §4.16/§4.18.
+**Hueco transversal cerrado en declaración, abierto en despacho:** el PHP
+declara **152/152** clases `*Event` de PM5, pero Rust solo despacha **32**
+(entidad 7, mundo 11, bloque 5, jugador 8, servidor 1; lista completa en §4.5).
+Los otros 120 existen como contrato para plugins, pero no tienen punto de
+disparo en el motor: su mecánica no está en el core (crecimiento/decay de
+bloque, transacciones de inventario, efectos, ...) o el evento lo provoca código
+PHP sin host call. Ver §4.5.
 
 **Límites estructurales restantes (documentados en §4):** no hay
 `MobEffectPacket`, así que los efectos son autoritativos pero no se dibujan;
@@ -54,52 +54,78 @@ formas parciales; no hay luz por bloque ni block entities.
 
 | Métrica | Valor |
 |---|---|
-| Clases/traits/interfaces declaradas en el API PHP | 929 (53 295 líneas, 46 archivos en php/ + 4 generados, 50 en runtime) |
-| Clases PM5 en `src/` | ~3 000 |
-| Módulos de paquete Bedrock implementados | 55 |
+| Declaraciones PM5 en `target/axolotl-pm/src` | 1540 en 1543 archivos |
+| Declaraciones en el API PHP (`php/`) | 1764 FQCN únicos (1810 declaraciones textuales) en 69 archivos, 113 067 líneas; con los 4 generados de runtime, 73 archivos y 114 868 líneas |
+| Cobertura por FQCN | **1540/1540 (100,0 %)** |
+| Archivos de runtime sincronizados | 73 (`runtime_files.php` ↔ `PHP_RUNTIME_FILES`) |
+| Módulos de paquete Bedrock implementados | 56 |
 | Tipos de entidad en la tabla nativa | 70 |
-| Structs de evento despachados desde Rust | 27 |
-| Clases `*Event` declaradas en PHP | 48 |
+| Eventos despachados desde Rust | 32 |
+| Clases `*Event` declaradas en PHP | 152 |
 
-Cobertura por **nombre de clase** (no por firma):
+Cobertura por **nombre de clase** (`php target/measure_class_parity.php`):
 
 | Módulo PM5 | Cubiertas / total |
 |---|---:|
-| `permission/` | 9/14 |
-| `scheduler/` | 11/15 |
-| `plugin/` | 13/21 |
-| `event/` | 48/152 |
-| `entity/` | 34/77 (entidades + `effect/*` + `object/*` 4/4 + `projectile/*` 9/11) |
-| `player/` | 3/14 |
-| `world/` | 87/276 (+ biomas 17/17, partículas 38/38, sonidos 21/119, `format` 4/4) |
-| `inventory/` | 2/34 |
-| `item/` | 5/146 (+`item/enchantment/` 6/12) |
-| `block/` | 402/402 (completo: 276 raíz, 39 `tile/`, 19 `inventory/`, 68 `utils/`) |
-| `crafting/` | 11/23 |
-| `form/` | 2/2 core (+12 de ext-forms empaquetadas) |
-| `lang/` | 2/3 |
+| `(*)` (raíz) | 9/9 |
+| `block/` | 402/402 |
+| `command/` | 53/53 |
+| `console/` | 4/4 |
+| `crafting/` | 25/25 |
+| `crash/` | 5/5 |
+| `data/` | 99/99 |
+| `entity/` | 77/77 |
+| `event/` | 152/152 |
+| `form/` | 2/2 |
+| `inventory/` | 35/35 |
+| `item/` | 154/154 |
+| `lang/` | 3/3 |
+| `network/` | 109/109 |
+| `permission/` | 14/14 |
+| `player/` | 16/16 |
+| `plugin/` | 22/22 |
+| `promise/` | 3/3 |
+| `resourcepacks/` | 9/9 |
+| `scheduler/` | 15/15 |
+| `stats/` | 1/1 |
+| `thread/` | 13/13 |
+| `timings/` | 3/3 |
+| `updater/` | 3/3 |
+| `utils/` | 33/33 |
+| `wizard/` | 1/1 |
+| `world/` | 278/278 |
 
-> En `item/` PM tiene una clase por item; aquí son data-driven (registro de 834
-> items). En `block/`, el módulo completo ha sido migrado al 100% (402/402
-> declaraciones en 9 archivos de runtime) manteniendo la jerarquía de herencia
-> real de PM5 (`Air extends Flowable extends Transparent extends Block`), todos
-> los traits/enums de `utils/`, tiles, inventarios de bloque y las 833
-> constantes y getters de `BlockTypeIds` y `VanillaBlocks`.
+> Los 1540 FQCN están declarados; eso no implica que cada método tenga
+> implementación real. La fase 22 priorizó el contrato (firmas, constantes,
+> jerarquía) y dejó marcados con `DEGRADACION` los métodos sin host call. En
+> `item/` PM tiene una clase por item; aquí son data-driven. En `block/` el
+> módulo está completo (402/402, jerarquía PM5 real, 833 constantes/getters de
+> `BlockTypeIds`/`VanillaBlocks`).
 
 Cobertura por **método público** de las clases grandes:
 
 | Clase | Métodos PM5 | Cubiertos | Faltan |
 |---|---:|---:|---:|
-| `Entity` + `Living` | 146 | 28 | 118 |
-| `Player` + `IPlayer` | 148 | 54 | 94 |
-| `Block` | 70 | 70 | 0 |
-| `World` | 141 | 85 | 56 |
-| `Item` | 62 | 17 | 45 |
+| `Entity` + `Living` (unión) | 143 | 31 | 112 |
+| `Player` + `IPlayer` (unión) | 145 | 53 | 92 |
+| `Block` | 67 | 67 | 0 |
+| `World` | 139 | 98 | 41 |
+| `Item` | 59 | 59 | 0 |
 
-> `World` es el único caso con métodos propios: el `World` del bridge declara
-> 99 métodos públicos, pero 14 no existen en PM5 (`tick`, `getName`,
-> `getTiles`, `isDaytime`…). La cobertura se cuenta sobre la intersección:
-> 85 de 141, faltan 56 (§4.22).
+Medición del 2026-11-27 (`target/measure_method_parity.php`, tokenizer sobre
+`target/axolotl-pm/src` y `php/*.php`; métodos públicos, sin mágicos, con
+herencia resuelta en el lado bridge). De 5 642 métodos públicos PM5 comparados
+faltan **775**; la mayoría de los huecos están en `Player`, `Entity`, `World`,
+`Utils`, `timings` e `inventory`, y son métodos de comportamiento, no de
+contrato de clase.
+
+> La cobertura cuenta métodos **propios** de la clase PM5 presentes en la
+> jerarquía del bridge (propios o heredados); no cuenta lo que PM5 hereda de
+> sus ancestros. Ejemplo: `getHealth()` falta en `Entity` pero está en `Living`,
+> así que un `Living`/`Player` lo tiene y un `Entity` base no. `World` es el
+> único caso con métodos propios: el `World` del bridge declara 114 métodos
+> públicos, 16 no existen en PM5 (`tick`, `getName`, `getTiles`, `setLoaded`…);
+> la intersección es 98 de 139, faltan 41 (§4.22).
 
 ---
 
@@ -118,7 +144,7 @@ Cobertura por **método público** de las clases grandes:
 | `object\PrimedTNT` | ✅ mecha 80, radio 4; los bloques se destruyen en `apply_explosions()` tras `EntityExplodeEvent` | ✅ `PrimedTNT` con `getFuse()`/`setFuse()` | 🟢 fase 11; evento en fase 14 |
 | `object\ExperienceOrb` | ✅ | ✅ `ExperienceOrb` + `World::dropExperience()` | 🟢 fase 11 |
 | `entity\effect\*` (`Effect`, `EffectInstance`, `EffectCollection`, `EffectManager`, `VanillaEffects`) | ✅ `WorldState::entity_effects` + tick de expiración | ✅ `addEffect`/`removeEffect`/`hasEffect`/`getEffects` sobre `entity.*` | 🟢 fase 7b (sin paquete de cliente, §4.9) |
-| `entity\AttributeFactory` / `AttributeMap` | 🟡 solo salud/tamaño | 🔴 | 🔴 |
+| `entity\AttributeFactory` / `AttributeMap` | 🟡 solo salud/tamaño | ✅ `Attribute`, `AttributeFactory` y `AttributeMap` en `entity_compat.php` (registro de atributos, rango, cálculo de valores) | 🟢 fase 22 |
 | `block\Block` | ✅ `block_states.rs`: estados, propiedades, colisión, `interact` | ✅ 70/70 métodos públicos de PM5 cubiertos al 100% (+23 métodos bridge para compatibilidad) | 🟢 fase 21 (§4.23) |
 | `block\BlockTypeIds` / `VanillaBlocks` | ✅ 833 tipos de bloque registrados | ✅ 833 constantes en `BlockTypeIds` (registro dinámico `newId`/`forName`) y 833 getters en `VanillaBlocks` + `__callStatic` (alias legacy) + `getAll()` | 🟢 fase 21 (§4.23) |
 | Formas y geometría (`Transparent`, `Opaque`, `Thin`, `Wall`, `Stair`, `Slab`, `Fence`, `Rail`...) | ✅ Colisión sólida básica en core | ✅ 115 clases en `block_shapes.php`, jerarquía de herencia PM5, `recalculateCollisionBoxes()` analítico | 🟢 fase 21 (§4.23) |
@@ -132,7 +158,7 @@ Cobertura por **método público** de las clases grandes:
 | `world\World` | 🟡 `world_state.rs`: 1 mundo, ediciones, chunks, hora, clima, dificultad, biomas por columna, colisiones, actualizaciones programadas | 🟢 85/141 (consultas, chunk cache, safe spawn, sonido/partículas, biomas, colisiones, vecinos) | 🟡 sin luz/multimundo/tiles/chunk-loaders (§4.17, §4.22) |
 | `world\biome\*` (`Biome`, `BiomeRegistry`, 15 biomas + `UnknownBiome`) | ✅ `biome_at`/`set_biome` sobre el generador + `world.get_biome`/`set_biome` | ✅ ids de `BiomeIds`, temperatura/lluvia/elevación/ground cover | 🟢 fase 15 (§4.17) |
 | `world\particle\*` (38) | ✅ `add_level_event_at` → `LevelEventPacket` | ✅ `Particle` + `ParticleBase` con `getPacketEvent()`/`encodeData()` | 🟢 fase 15 (salvo `FloatingText`) |
-| `world\sound\*` (119) | ✅ `add_sound_at` → `LevelSoundEventPacket` + cola `LevelEvent` | 🟡 21/119 con `SoundBase` | 🟡 fase 15, resto sin portar |
+| `world\sound\*` (119) | ✅ `add_sound_at` → `LevelSoundEventPacket` + cola `LevelEvent` | ✅ 119/119 en `world_sound_compat.php` (constantes de `LevelSoundEvent`/`LevelEvent`, `NoteSound`, `RecordSound`) | 🟢 fase 22 |
 | `world\WorldManager` | 🟡 un solo `WorldState` | 🟡 multi-mundo por nombre | 🟡 |
 | `world\format\*` (`Chunk`, `SubChunk`, `HeightArray`, `ChunkException`) | ✅ Bedrock + Java | ✅ `Chunk` decodifica el payload, coordenadas, capa local y subsecciones; `HeightArray` completo | 🟢 fase 17 (§4.19) |
 | `world\BlockTransaction` | ✅ `World::setBlockAt()` por bloque | ✅ `addBlock`/`addBlockAt`/`fetchBlock`/`getBlocks`/validadores/`apply()` atómico | 🟢 fase 18 (§4.20) |
@@ -140,27 +166,27 @@ Cobertura por **método público** de las clases grandes:
 | `player\Player` (+`IPlayer`) | 🟡 `session.rs`: login, movimiento, chat, vida, XP, comida, vuelo, sneak | 🟡 54/148 | 🟡 |
 | `player\OfflinePlayer` | ✅ `players/*.json` | ✅ `player.load/save` | 🟢 |
 | `player\GameMode` | ✅ ids 0-3 | ✅ clase final con `SURVIVAL()`, `fromString`, `fromId`, `id()`; `Player::getGamemode(): GameMode` | 🟢 (clase, no `enum`) |
-| `PlayerInventory` / `inventory\*` | ✅ `inventory.rs` + transacciones atómicas + `ItemStackRequest` | 🔴 array privado en memoria | 🔴 doble fuente de verdad |
-| `inventory\InventoryTransaction` | ✅ | 🔴 | 🔴 |
+| `PlayerInventory` / `inventory\*` | ✅ `inventory.rs` + transacciones atómicas + `ItemStackRequest` | ✅ proxy PHP con host calls `inventory.*` (§4.2); 24 clases de transacción/validación en `inventory_compat.php` | 🟢 fases 4 y 22 |
+| `inventory\InventoryTransaction` | ✅ | ✅ declarada con `Transaction`, `SlotValidator` y validadores en `inventory_compat.php`; la transacción real se resuelve en el core | 🟡 fase 22 (sin host call por transacción) |
 | `item\Item` / `ItemFactory` | ✅ registro 834 + NBT de red | 🟡 17/62 + NBT (`ench`, `display`) en ida y vuelta | 🟡 |
 | `item\enchantment\*` (`Enchantment`, `EnchantmentInstance`, `VanillaEnchantments`) | ✅ ids Bedrock por NBT | ✅ `Item::addEnchantment`/`getEnchantments` sobre `ench` | 🟢 fase 7b |
 | `crafting\CraftingManager` | ✅ `crafting.rs` (2 261) | ✅ proxy sobre `crafting.*` (`getCraftingManager()` real) | 🟢 fase 9 |
-| `event\*` (152) | 🟡 27 despachados (12 previos + entidad/daño + mundo + bloque/chunk + sonido/partícula) | 🟡 48 declarados | 🟡 ver §4.5 |
+| `event\*` (152) | 🟡 32 despachados (entidad 7, mundo 11, bloque 5, jugador 8, servidor 1) | ✅ 152/152 declarados (`event_compat.php` + `event.php`) | 🟡 declaración completa, despacho parcial (§4.5) |
 | `event\world\WorldSoundEvent`, `WorldParticleEvent` | ✅ cola `PendingWorldEffect` drenada en el tick + `dispatch_event_sync`; cancelar evita el packet y `setSound`/`setParticle`/`setRecipients` cambian lo enviado | ✅ clases con `getSound()`/`getParticle()`/`getPosition()`/`getRecipients()` sobre `WireSound`/`WireParticle` | 🟢 fase 16 (§4.18) |
 | `event\world\*` (`WorldSaveEvent`, `SpawnChangeEvent`, `WorldDifficultyChangeEvent`, `ChunkLoadEvent` + base `WorldEvent`/`ChunkEvent`) | ✅ cola `PendingWorldEvent` drenada en el tick; `ChunkLoadEvent` una vez por columna | ✅ clases con `getWorld()`/`getPreviousSpawn()`/`getOldDifficulty()`/`getChunk()` e `EventFactory` | 🟢 fases 13-14 (§4.15/§4.16) |
 | `event\block\*` de cambio (`BlockSpreadEvent`, `BlockFormEvent`) | ✅ hook `BlockEventHook` consultado por `fluid::flow_into`/`liquid_collide` antes de escribir | ✅ `WorldBlockChangeEvent` + `getSource()`/`getCausingBlock()`/`getNewState()` sobre `Block::fromStateId()` | 🟢 fase 14 (§4.16) |
 | `event\entity\EntityExplodeEvent` | ✅ TNT (`explode_into`) y `Explosion` de PHP (`world.explode`) encolan; `apply_explosions()` dispara antes de destruir | ✅ `getEntity`/`getPosition`/`getBlockList`/`setBlockList`/`getYield`/`setYield` | 🟢 fase 19 (§4.21) |
-| `event\block\BlockGrowEvent`, `LeavesDecayEvent` | 🟡 el random tick crece/decae sin evento previo (`TickScene::set_block`) | 🔴 sin clase PHP ni struct Rust | 🟡 siguiente paso (§4.16) |
-| `command\*` (53) | ✅ 49 comandos + framework | ✅ `Command`, `SimpleCommand`, `ClosureCommand`, `PluginCommand`, `CommandMap`, `VanillaCommand` | 🟢 |
-| `permission\*` (14) | ✅ nodos + attachments | ✅ 9/14 | 🟢 |
-| `scheduler\*` (15) | ✅ tick desde Rust | ✅ 11/15 (`AsyncPool` sin pool real) | 🟢/🟡 |
-| `plugin\*` (22) | ✅ manager, orden topológico, `.phar` | ✅ 13/21 | 🟢 |
+| `event\block\BlockGrowEvent`, `LeavesDecayEvent` | 🟡 el random tick crece/decae sin evento previo (`TickScene::set_block`) | ✅ clases declaradas en `event_compat.php` | 🟡 contrato sin despacho (§4.5) |
+| `command\*` (53) | ✅ 49 comandos + framework | ✅ 53/53 (`command_compat.php`: 41 comandos vanilla + `SimpleCommandMap` + `CommandStringHelper`) | 🟢 fase 22 |
+| `permission\*` (14) | ✅ nodos + attachments | ✅ 14/14 (`services_compat.php`) | 🟢 fase 22 |
+| `scheduler\*` (15) | ✅ tick desde Rust | ✅ 15/15 (`services_compat.php`; `AsyncPool` sigue sin pool real) | 🟢/🟡 fase 22 |
+| `plugin\*` (22) | ✅ manager, orden topológico, `.phar` | ✅ 22/22 (`services_compat.php`) | 🟢 fase 22 |
 | `form\Form` (+ ext-forms) | ✅ `ModalFormRequestPacket` 0x64 / `ModalFormResponsePacket` 0x65 | ✅ `Form`, `SimpleForm`, `CustomForm`, `ModalForm`, `Button` y 6 elementos | 🟢 fase 8 |
 | `Server`, `Logger`, `Config`, `TextFormat`, `Utils` | — | ✅ / 🟡 (`Utils` 6 de ~30) | 🟢/🟡 |
 | `math\Vector3/Vector2/AABB`, `Position`, `Location` | ✅ `Vector3f` + `Aabb` | ✅ completos | 🟢 |
 | `nbt\*` | ✅ NBT de red | ✅ árbol + serializadores | 🟢 |
 | `scoreboard`, `apiBossBar` (plugins externos) | ✅ ambos lados | ✅ | 🟢 |
-| `resourcepacks\*`, `lang\*`, `promise\*`, `thread\*`, `data\*`, `timings` | 🟡 handshake / `translations.rs` / crash / metrics | 🟡 `thread.php`, `Language` parciales | 🟡 |
+| `resourcepacks\*`, `lang\*`, `promise\*`, `thread\*`, `data\*`, `timings` | 🟡 handshake / `translations.rs` / crash / metrics | ✅ declaradas 100% (`infra_compat.php`, `data_compat.php`, `services_compat.php`); la conexión real sigue siendo parcial | 🟡 fase 22 |
 
 ---
 
@@ -272,7 +298,23 @@ Límites conocidos:
 - `addItem()`/`removeItem()` resuelven apilado y sobrante en PHP y empujan cada
   slot tocado; no hay host call atómico todavía.
 
-### 4.5 Eventos declarados que nunca se disparan
+### 4.5 Eventos declarados y eventos despachados
+
+La fase 22 completa la declaración: las **152** clases `*Event` de PM5 existen en
+el API PHP (`event/` 152/152). El despacho desde Rust sigue en **32**:
+
+| Familia | Nº | Eventos |
+|---|---:|---|
+| Entidad | 7 | `EntitySpawn`, `EntityDamage`, `EntityDamageByEntity`, `EntityDamageByChildEntity`, `EntityDeath`, `EntityDespawn`, `EntityExplode` |
+| Mundo | 11 | `WorldInit`, `WorldLoad`, `WorldUnload`, `WorldSave`, `SpawnChange`, `WorldDifficultyChange`, `WorldSound`, `WorldParticle`, `ChunkLoad`, `ChunkPopulate`, `ChunkUnload` |
+| Bloque | 5 | `BlockBreak`, `BlockPlace`, `BlockSpread`, `BlockForm`, `AnvilDamage` |
+| Jugador | 8 | `PlayerJoin`, `PlayerQuit`, `PlayerChat`, `PlayerCommandPreprocess`, `PlayerMove`, `PlayerInteract`, `PlayerDeath`, `PlayerRespawn` |
+| Servidor | 1 | `ServerCommand` |
+
+Los **120 restantes** son contrato puro: no hay punto de disparo en el motor.
+Declararlos permite que un plugin los importe y registre un listener, pero ese
+listener no se ejecutará hasta que exista el host call correspondiente. El
+detalle histórico de lo que sí se despacha va debajo.
 
 **Fase 3 (2026-11-17):** los eventos de entidad ya tienen contrato completo
 (`fromArray`/`toArray` + alta en `EventFactory`) y se despachan:
@@ -686,8 +728,8 @@ más `GrassyBiome`/`SandyBiome`/`SnowyBiome` y `UnknownBiome`, con
 ids sin clase portada devuelven `UnknownBiome` (id correcto, nombre
 `Unknown`).
 
-**Consultas de `World`** — 85 de los 141 métodos públicos de PM5 (el bridge
-declara 99; 14 son propios):
+**Consultas de `World`** — 98 de los 139 métodos públicos de PM5 (el bridge
+declara 114; 16 son propios):
 constantes `Y_MIN`/`Y_MAX`/`TIME_*`/`DIFFICULTY_*`, `isInWorld`,
 `getMinY`/`getMaxY`, `getTimeOfDay`, `isDaytime`/`isNighttime`,
 `getSunAnglePercentage`/`Radians`/`Degrees` y `computeSunAnglePercentage`,
@@ -866,12 +908,13 @@ Límites (divergencias documentadas):
 
 ### 4.22 Auditoría de `World`: colisiones y actualizaciones — ✅ fase 20
 
-`World.php` de PM5 tiene **141 métodos públicos**. El `World` del bridge
-declara **99**, de los que **85** existen en PM5 y 14 son propios del port
-(`__toString`, `addPlayer`, `dropItemNaturally`, `getEntityAt`, `getName`,
-`getPlayerCount`, `getPlayerSpawnLocation`, `getTick`, `getTiles`, `isDaytime`,
-`isNighttime`, `isTimeRunning`, `removePlayer` y `tick`), que no cuentan como
-cobertura: faltan **56 métodos de PM5**. De los que faltaban, se completaron
+`World.php` de PM5 tiene **139 métodos públicos** propios (sin contar
+heredados). El `World` del bridge declara **114**, de los que **98** existen en
+PM5 y **16** son propios del port (`__toString`, `addPlayer`,
+`dropItemNaturally`, `getEntityAt`, `getName`, `getPlayerCount`,
+`getPlayerSpawnLocation`, `getTick`, `getTiles`, `isTimeRunning`,
+`removePlayer`, `tick`, `setLoaded`…), que no cuentan como cobertura: faltan
+**41 métodos de PM5**. De los que faltaban, se completaron
 los que tienen mecánica nativa real (no `generator`/`light`, ya documentados
 como no portados):
 
@@ -984,6 +1027,79 @@ evitar archivos monolíticos y conflictos de carga:
 
 ---
 
+### 4.24 Fase 22: paridad de clases PM5 (1540/1540) — ✅ 2026-11-27
+
+Doce módulos nuevos en `crates/php-plugin-bridge/php/` cierran la matriz por
+FQCN:
+
+| Archivo | Declaraciones | Scope |
+|---|---:|---|
+| `network_compat.php` | 19 | red base, query, UPnP |
+| `event_compat.php` | 98 (+`EventGuards`) | eventos |
+| `data_compat.php` | 76 | block states, serializers, mapas de IDs |
+| `world_compat.php` | 90 | mundo, biomas, partículas, `format` |
+| `world_sound_compat.php` | 85 | sonidos |
+| `entity_compat.php` | 38 | entidades y jugador |
+| `command_compat.php` | 46 | comandos vanilla |
+| `misc_compat.php` | 38 | crafting, utils, raíz |
+| `infra_compat.php` | 26 | consola, crash, promise, resource packs |
+| `inventory_compat.php` | 24 | inventario y transacciones |
+| `services_compat.php` | 21 | permisos, plugin, scheduler, thread, lang, timings |
+| `network_mcpe_compat.php` | 90 (+`McpeProtocolCompat`) | protocolo MCPE |
+
+Orden de carga (dependencias): `network` → `event` → `data` → `world` →
+`world_sound` → `entity` → `command` → `misc` → `infra` → `inventory` →
+`services` → `network_mcpe` (último: necesita `ChunkListener`, `ObjectSet`,
+`AssumptionFailedError`, `Promise*` y el `TypeConverter` de `block_tiles.php`).
+`runtime_files.php` y `PHP_RUNTIME_FILES` quedan sincronizados en 73 archivos.
+
+Límites de la fase:
+
+- La cobertura es por FQCN, no por método. Cada archivo marca con `DEGRADACION`
+  los métodos sin host call; no se inventó lógica de servidor en PHP.
+- `EventGuards` (`pocketmine\event\EventGuards`) y `McpeProtocolCompat` son
+  helpers del bridge, no clases PM5; quedan fuera del conteo de paridad.
+- `network_mcpe_compat.php` no redeclara `TypeConverter`: usa el stub de
+  `block_tiles.php`.
+- Los 120 eventos sin despacho siguen siendo contrato muerto (§4.5).
+
+Auditoría estática de los 12 módulos (652 clases, 2026-11-27): **62 métodos
+ausentes** (47 privados, 5 protegidos, 10 públicos) en 23 clases y **76 firmas
+incompatibles** en 49 clases. Casi todo el hueco son internals (`LevelDB`,
+`JwtUtils`, `StaticPacketCache`, serializers); de API real solo queda
+`Compressor` (abajo).
+
+Corregido tras la auditoría:
+
+- imports `pocketmine\effect\EffectInstance` → `pocketmine\entity\effect\` y
+  `pocketmine\entity\ItemEntity` → `pocketmine\entity\object\`;
+- `PacketHandler` sin calificar en `network_mcpe_compat.php` (resolvía a
+  `pocketmine\network\mcpe\PacketHandler`, inexistente);
+- `BaseWorldProvider` ahora llama a `loadLevelData()` desde el constructor
+  (`RegionWorldProvider` lo implementa; `LevelDB` hereda un stub que lanza);
+- `Noise`/`Simplex` con la firma PM5: `getNoise2D()`/`getNoise3D()` abstractos,
+  `noise2D()`/`noise3D()` concretos con octavas, `$normalized` y `expansion`,
+  más `linearLerp`/`bilinearLerp`/`trilinearLerp`; `Simplex` aporta la octava
+  única. Un generador de plugin con la firma PM5 ya satisface la clase base
+  (`target/php_world_check.php`, 27 comprobaciones);
+- `World`: 13 helpers PM5 (`blockHash`, `chunkBlockHash`, `getBlockXYZ`,
+  `getXZ`, `getDifficultyFromString`, `get/setChunkTickRadius`,
+  `get/add/removeRandomTickedBlock`, `getNextSoundHandleId`,
+  `getSoundHandleId`, `removeSoundHandleId`) y `chunkHash()` Morton (antes
+  empaquetaba `x << 32 | z`, así que los hashes que ven los plugins cambian a
+  los valores de PM5); el bridge implementa
+  `morton2d_decode`/`morton3d_encode`/`morton3d_decode` en `item.php` porque la
+  extensión `morton` no está cargada.
+
+Pendiente de API, documentado como degradación:
+
+- `Compressor::getNetworkType()` devuelve `int` porque `CompressionAlgorithm`
+  no existe ni en el bridge ni en el snapshot de `target/axolotl-pm`.
+- `target/axolotl-pm` es un snapshot parcial: no incluye
+  `world/format/PalettedBlockArray.php` ni `CompressionAlgorithm.php`, así que
+  algunas firmas de `world\format` no son resolubles contra él.
+
+---
 ## 5. Plan de implementación, clase por clase
 
 Cada fila se cierra con: host calls nativos + clase PHP hidratada + test.
@@ -1013,6 +1129,7 @@ Cada fila se cierra con: host calls nativos + clase PHP hidratada + test.
 | 19 | `world\Explosion` | preview de bloques (`world.explosion_blocks`) + encolado (`world.explode`) reutilizando la mecánica de la TNT; `EntityExplodeEvent` en el tick y daño por radio | 🟡 hecho 2026-11-18 (ver §4.21; sin fuego/knockback/sonido) |
 | 20 | `World`: colisiones y actualizaciones | `getBlockCollisionBoxes`/`getCollisionBlocks`/`getCollisionBoxes`, `scheduleDelayedBlockUpdate`, `notifyNeighbourBlockUpdate` sobre las APIs nativas; derivados `isSpawnChunk`/`getAdjacentChunks`/`chunkHash` | ✅ hecho 2026-11-18 (ver §4.22); 85/141 métodos de PM5 (99 en el bridge) |
 | 21 | Módulo `block` completo | 402 declaraciones PM5 en 9 archivos (`block_utils.php`, `block.php`, `block_shapes.php`, `block_fluids.php`, `block_plants.php`, `block_tiles.php`, `block_inventory.php`, `block_interactive.php`, `block_concrete.php`); 70/70 métodos públicos en `Block`, 833 constantes en `BlockTypeIds`, 833 getters en `VanillaBlocks`, jerarquía PM5 exacta y 8 suites de tests de integración | ✅ hecho 2026-11-18 (ver §4.23) |
+| 22 | Paridad de clases PM5 | 12 módulos `*_compat.php` (652 declaraciones nuevas), 1540/1540 FQCN, registro en `runtime_files.php`/`PHP_RUNTIME_FILES` (73 archivos), corrección de firmas de `ChunkListener` y helpers `EventGuards`/`McpeProtocolCompat` | ✅ hecho 2026-11-27 (ver §4.24) |
 
 ---
 
@@ -1024,8 +1141,8 @@ Cada fila se cierra con: host calls nativos + clase PHP hidratada + test.
   inventario (§2.13) y formularios (§2.16) siguen vigentes.
 - Comando para recalcular el conteo de clases PM5:
   `grep -rhoE "^(final |abstract )?(class|interface|trait|enum) [A-Za-z0-9_]+" target/axolotl-pm/src/<dir> | wc -l`.
-- Conteo del API PHP (929 clases, 53 295 líneas, 48 `*Event`, 50 archivos de runtime: 46 en `php/` + 4 generados) y de los structs
-  despachados desde Rust (27):
+- Conteo del API PHP (1764 FQCN únicos, 1810 declaraciones textuales, 73 archivos
+  de runtime, 114 868 líneas) y de los structs despachados desde Rust (32):
   ```bash
   php -r '$c=0;$l=0;$e=0; foreach (glob("crates/php-plugin-bridge/php/*.php") as $f) {
     $s=file_get_contents($f); $l+=substr_count($s,"\n");
@@ -1035,11 +1152,12 @@ Cada fila se cierra con: host calls nativos + clase PHP hidratada + test.
   grep -rn "impl Event for" crates/php-plugin-bridge/src/events/*.rs | wc -l
   ```
 
-Verificación de la última pasada (fase 21, 2026-11-18):
+Verificación acumulada (fase 21, 2026-11-18; la fase 22 repitió
+`php-plugin-bridge --lib`, `php -l`, paridad y `load_runtime`):
 
 ```bash
 cargo test -p server-core --lib                        # 414 OK (0 fallos)
-cargo test -p php-plugin-bridge --lib                  # 49 OK (bootstrap con 50 archivos de runtime sincronizados)
+cargo test -p php-plugin-bridge --lib                  # 56 OK (bootstrap con 73 archivos de runtime sincronizados)
 cargo test -p php-plugin-bridge --test block_core      # 2 OK (bootstrap_runtime_ready + block_core_classes_and_registries)
 cargo test -p php-plugin-bridge --test block_shapes    # 1 OK (block_shapes_and_geometry)
 cargo test -p php-plugin-bridge --test block_interactive # 1 OK (block_interactive_containers_redstone)
@@ -1049,18 +1167,27 @@ cargo test -p php-plugin-bridge --test block_inventory # 1 OK (block_inventory_c
 cargo test -p php-plugin-bridge --test block_utils     # 1 OK (block_utils_enums_and_traits: 68/68 declaraciones)
 cargo test -p php-plugin-bridge --test block_state_classes # 1 OK (air_state_resolves_to_the_air_class)
 cargo test -p bedrock-protocol --lib                   # 118 OK (incluye modal_form 2/2)
-php -l crates/php-plugin-bridge/php/*.php              # 46 archivos PHP limpios (0 errores de sintaxis)
+php -l crates/php-plugin-bridge/php/*.php              # 69 archivos PHP limpios (0 errores de sintaxis)
 php target/php_world_check.php                         # 27 comprobaciones del módulo world (ALL OK)
 php target/measure_block_coverage.php                  # 402/402 declaraciones PM5 encontradas (0 missing)
 php target/check_block_methods.php                     # 70/70 métodos públicos PM5 en Block cubiertos (0 missing)
 ```
 
+La fase 22 verificó además: `php target/measure_class_parity.php` (1540/1540),
+`php target/agent-briefs/load_runtime.php crates/php-plugin-bridge/php`
+(1865 clases, 107 interfaces, 45 traits) y `check_scope` en los 12 módulos
+(0 faltantes, 0 duplicadas). Tras los cambios de ruido y `World` se repitieron
+`php target/php_world_check.php` (27 OK) y
+`cargo test -p php-plugin-bridge --test world_collision` (1 OK, hash Morton).
+Las suites `block_*`, `server-core` y `bedrock-protocol` de la lista son de la
+fase 21 y no se repitieron.
+
 `tick_never_generates_chunks_on_its_thread` mide un presupuesto absoluto de
 40 ms. En una pasada de esta máquina falló con ~500 ms y en la última pasó,
 incluso sin los cambios de la fase 7b (comprobado comentando el tick de
 efectos), así que es ruido del entorno y no del port.
 
-Boot del runtime PHP completo (valida firmas entre los 50 archivos): copiar
+Boot del runtime PHP completo (valida firmas entre los 73 archivos): copiar
 `crates/php-plugin-bridge/php/*.php` + los `*.php` de
 `target/debug/build/php-plugin-bridge-*/out/` a un directorio y ejecutar
 `php bootstrap.php`; debe imprimir `[PHP/RUNTIME] Runtime ready`.
@@ -1070,17 +1197,3 @@ pierde, se recrea con el mismo patrón: definir un `pocketmine\runtime\Bridge`
 falso y requerir `text.php`, `math.php`, `permission.php`, `command.php`,
 `item.php`, `world.php`, `player.php` en ese orden.
 
-`tick_never_generates_chunks_on_its_thread` mide un presupuesto absoluto de
-40 ms. En una pasada de esta máquina falló con ~500 ms y en la última pasó,
-incluso sin los cambios de la fase 7b (comprobado comentando el tick de
-efectos), así que es ruido del entorno y no del port.
-
-Boot del runtime PHP completo (valida firmas entre los 42 archivos): copiar
-`crates/php-plugin-bridge/php/*.php` + los `*.php` de
-`target/debug/build/php-plugin-bridge-*/out/` a un directorio y ejecutar
-`php bootstrap.php`; debe imprimir `[PHP/RUNTIME] Runtime ready`.
-
-El harness PHP vive en `target/` porque el proyecto no tiene runner PHP; si se
-pierde, se recrea con el mismo patrón: definir un `pocketmine\runtime\Bridge`
-falso y requerir `text.php`, `math.php`, `permission.php`, `command.php`,
-`item.php`, `world.php`, `player.php` en ese orden.

@@ -11,11 +11,20 @@
 //! the generated `Chunk` — the same world the bridge would fetch via
 //! `world.get_chunk`.
 //!
-//! Chunks covered:
-//! - (0, 0): river/forest column, water surface at Y = 62 (225 blocks),
-//!   section 7 fluidCount 812 (`hasFluid() == true` in 26.1).
-//! - (29, 1): plains chunk (212 plains + 44 ocean biome cells) with its
-//!   own water column: 66 blocks at Y = 62, section 7 fluidCount 424.
+//! Chunks covered, measured cell by cell on the current generator (seed 0,
+//! `NormalGenerator` = `VanillaGenerator`: Java 1.18+ density, surface rules
+//! and biome sampling at Y = 64; sea level 63, so the topmost water block is
+//! Y = 62; section 7 is Y 48..=63):
+//! - (0, 0): river column (176 river + 80 ocean biome cells, dominant cell
+//!   river 7). 178 columns carry water at Y 62 - every run is contiguous,
+//!   ends exactly at Y 62, has solid ground under it and no water above -
+//!   and the other 78 are dry land at Y 62..68. Section 7 fluidCount 600,
+//!   blockCount 3852 (`hasFluid() == true` in 26.1).
+//! - (29, 1): dry ocean chunk (all 256 cells ocean 4) whose terrain runs
+//!   Y 68..80 above the water line: no water at Y 62 and no fluid at all,
+//!   so section 7 fluidCount is 0. BDS itself produces this shape: the
+//!   capture `data/bds-reference/seed-0.json` has (0, 2) with biome 4 in
+//!   all 256 columns and a heightmap of 128..144 (above the sea).
 
 use bedrock_world::block_id;
 use bedrock_world::java_chunk::{ChunkBuilder, ModernChunk, ModernProfile, MIN_Y, SECTIONS};
@@ -73,7 +82,10 @@ fn decode_java_sections(data: &[u8], profile: &ModernProfile) -> Vec<DecodedSect
             );
         }
         if fluid {
-            let expected_fluids = entries.iter().filter(|&&s| (86..=117).contains(&s)).count();
+            let expected_fluids = entries
+                .iter()
+                .filter(|&&s| ModernChunk::is_fluid_for_protocol(profile.protocol, s))
+                .count();
             assert_eq!(
                 fluid_count as usize, expected_fluids,
                 "sección {section}: fluidCount {fluid_count} != fluidos reales {expected_fluids}"
@@ -230,22 +242,22 @@ fn check_real_column(chunk: &Chunk, profile: &ModernProfile) -> Vec<DecodedSecti
 }
 
 #[test]
-fn real_column_chunk_0_0_ocean_water_y62_fluidcount_812() {
+fn real_column_chunk_0_0_river_water_y62_fluidcount_600() {
     let generator = NormalGenerator::new(0);
     let chunk = generator.generate_chunk_internal(0, 0);
     let profile = ModernProfile::for_protocol(775).unwrap(); // 26.1
 
     let sections = check_real_column(&chunk, &profile);
 
-    // Ocean-level water: surface at the sea level Y = 62 in the decoded
-    // column (225 water blocks at Y62 in Bedrock, seed 0).
+    // Sea-level water: the surface of every flooded column is the Y = 62
+    // block (178 water blocks at Y62 in Bedrock, seed 0).
     let truth = truth_blocks(&chunk);
     let water_y62: Vec<_> = truth
         .iter()
         .filter(|&&(_, y, _, id)| y == 62 && id == block_id::WATER)
         .collect();
     assert!(!water_y62.is_empty(), "chunk 0,0 debería tener agua en Y62");
-    assert_eq!(water_y62.len(), 225, "agua Bedrock en Y62 (0,0)");
+    assert_eq!(water_y62.len(), 178, "agua Bedrock en Y62 (0,0)");
     for &&(x, _, z, _) in &water_y62 {
         assert_eq!(
             java_state_at(&sections, x, 62, z),
@@ -254,10 +266,35 @@ fn real_column_chunk_0_0_ocean_water_y62_fluidcount_812() {
         );
     }
 
+    // Measured column by column, not assumed from the count: every water
+    // cell belongs to one run that ends exactly at Y 62, the bed under the
+    // run is solid (no air pocket) and nothing above Y 62 is water.
+    for z in 0..16usize {
+        for x in 0..16usize {
+            let mut y = 62;
+            while y > MIN_Y && chunk.get_block(x, y, z) == block_id::WATER {
+                y -= 1;
+            }
+            if y == 62 {
+                continue; // dry column
+            }
+            assert_ne!(
+                chunk.get_block(x, 63, z),
+                block_id::WATER,
+                "agua por encima de Y62 en ({x},{z})"
+            );
+            assert_ne!(
+                chunk.get_block(x, y, z),
+                block_id::AIR,
+                "aire bajo el agua en ({x},{z})"
+            );
+        }
+    }
+
     // 26.1: the fluid counter is real, so hasFluid() is true and the
     // client can swim instead of falling through the water.
-    assert_eq!(sections[7].fluid_count, 812, "fluidCount sección 7");
-    assert_eq!(sections[7].block_count, 3866);
+    assert_eq!(sections[7].fluid_count, 600, "fluidCount sección 7");
+    assert_eq!(sections[7].block_count, 3852);
     assert!(ModernChunk::has_fluid(sections[7].fluid_count));
     assert!(sections
         .iter()
@@ -273,35 +310,33 @@ fn real_column_chunk_29_1() {
 
     let sections = check_real_column(&chunk, &profile);
 
-    // Plains-dominated column (dominant cell = PLAINS 1); the biome
-    // histogram also holds 44 ocean cells, which is where its water
-    // comes from.
-    assert_eq!(chunk.biomes[7 * 16 + 7], 1, "bioma dominante (29,1)");
-
-    // This chunk also has water at Y62 (66 blocks, seed 0), with its
-    // own 26.1 fluid counter — and no other section carries fluid.
+    // Dry ocean column: all 256 cells are ocean (4) and the terrain sits
+    // above the water line (Y 68..80), so nothing is flooded.
+    assert_eq!(chunk.biomes[7 * 16 + 7], 4, "bioma dominante (29,1)");
     let truth = truth_blocks(&chunk);
     let water_y62 = truth
         .iter()
         .filter(|&&(_, y, _, id)| y == 62 && id == block_id::WATER)
         .count();
-    assert_eq!(water_y62, 66, "agua Bedrock en Y62 (29,1)");
-    assert_eq!(sections[7].fluid_count, 424, "fluidCount sección 7 (29,1)");
-    assert!(ModernChunk::has_fluid(sections[7].fluid_count));
-    assert!(sections
+    assert_eq!(water_y62, 0, "agua Bedrock en Y62 (29,1)");
+    let water = truth
         .iter()
-        .enumerate()
-        .all(|(s, _)| s == 7 || sections[s].fluid_count == 0));
+        .filter(|&&(_, _, _, id)| id == block_id::WATER)
+        .count();
+    assert_eq!(water, 0, "agua Bedrock en (29,1)");
+    assert_eq!(sections[7].fluid_count, 0, "fluidCount sección 7 (29,1)");
+    assert!(!ModernChunk::has_fluid(sections[7].fluid_count));
+    assert!(sections.iter().all(|section| section.fluid_count == 0));
 }
 
 #[test]
 fn real_column_decodes_under_every_modern_profile() {
     let generator = NormalGenerator::new(0);
     let chunk = generator.generate_chunk_internal(0, 0);
-    for protocol in [769, 770, 773, 774, 775] {
+    for protocol in [769, 770, 773, 774, 775, 777] {
         let profile = ModernProfile::for_protocol(protocol).unwrap();
         let sections = check_real_column(&chunk, &profile);
-        assert_eq!(sections[7].block_count, 3866, "protocolo {protocol}");
+        assert_eq!(sections[7].block_count, 3852, "protocolo {protocol}");
         assert_eq!(
             sections[7].biome,
             profile.plains_biome(),
@@ -400,21 +435,33 @@ fn check_legacy_column(chunk: &Chunk) {
     // Biome tail: plains (1) in the 256 trailing bytes.
     assert_eq!(&encoded[encoded.len() - 256..], &[1u8; 256]);
 
-    // Same block in the same coordinate (Y + 64 shift).
+    // Same block in the same coordinate (Y + 64 shift). Only cells inside
+    // the 1.12.2 column (Y -64..=191, i.e. `relative` 0..=255) reach the
+    // payload at all. Below Y = 0 the column is deepslate (Y -63..=-1 at
+    // seed 0) and 1.12.2 has no state for it, so no translation is required
+    // there: the equality check below still runs and pins those cells to
+    // air, which is what the wire carries.
     let mut expected = 0usize;
     for &(x, y, z, id) in &truth {
-        assert!(ChunkBuilder::is_mapped(id), "id {id} sin traducción legacy");
-        let state = ChunkBuilder::java_state(id);
-        if state != ChunkBuilder::JAVA_AIR {
-            expected += 1;
-        }
         let relative = y + 64;
         if !(0..=255).contains(&relative) {
             continue;
         }
+        if y >= 0 {
+            assert!(ChunkBuilder::is_mapped(id), "id {id} sin traducción legacy");
+        }
+        let state = ChunkBuilder::java_state(id);
+        if state != ChunkBuilder::JAVA_AIR {
+            expected += 1;
+        }
         let section = (relative >> 4) as usize;
         let index = (((relative & 15) << 8) | (((z & 15) as i32) << 4) | (x as i32)) as usize;
-        let got = java[section].as_ref().map_or(-1, |entries| entries[index]);
+        // A section left out of the payload is all air (the encoder drops
+        // sections whose cells are all air), which is what deepslate below
+        // Y = 0 becomes here.
+        let got = java[section]
+            .as_ref()
+            .map_or(ChunkBuilder::JAVA_AIR, |entries| entries[index]);
         assert_eq!(got, state, "({x},{y},{z}) id {id}");
     }
 
@@ -456,7 +503,7 @@ fn synthetic_half_water_section_has_fluid_2048() {
         }
     }
 
-    for protocol in [769, 775] {
+    for protocol in [769, 775, 777] {
         let profile = ModernProfile::for_protocol(protocol).unwrap();
         let sections = decode_java_sections(&ModernChunk::from_chunk(&chunk, &profile), &profile);
         assert_eq!(sections[7].block_count, 2048, "protocolo {protocol}");
@@ -464,8 +511,12 @@ fn synthetic_half_water_section_has_fluid_2048() {
             assert_eq!(sections[7].fluid_count, 2048, "protocolo {protocol}");
             assert!(ModernChunk::has_fluid(sections[7].fluid_count));
         }
-        // Java entry (y=7,z=0,x=0) is water; (y=8,z=0,x=0) is air.
-        assert_eq!(sections[7].entries[7 << 8], 86, "protocolo {protocol}");
+        // Java entry (y=7,z=0,x=0) is water (86 on <=775, 89 on 777); (y=8,z=0,x=0) is air.
+        assert_eq!(
+            sections[7].entries[7 << 8],
+            profile.block_state("water"),
+            "protocolo {protocol}"
+        );
         assert_eq!(sections[7].entries[8 << 8], 0, "protocolo {protocol}");
     }
 }
@@ -503,6 +554,14 @@ fn synthetic_bedrock_stone_dirt_grass_column() {
     assert_eq!(java_state_at(&sections, 3, -33, 5), ModernChunk::AIR);
     assert_eq!(java_state_at(&sections, 3, 100, 5), ModernChunk::AIR);
     assert_eq!(chunk.get_highest_block_at(3, 5), Some(-34));
+
+    let p777 = ModernProfile::for_protocol(777).unwrap();
+    let sections_777 = decode_java_sections(&ModernChunk::from_chunk(&chunk, &p777), &p777);
+    assert_eq!(java_state_at(&sections_777, 0, -64, 0), p777.block_state("bedrock"));
+    assert_eq!(java_state_at(&sections_777, 3, -48, 5), ModernChunk::STONE);
+    assert_eq!(java_state_at(&sections_777, 3, -38, 5), ModernChunk::DIRT);
+    assert_eq!(java_state_at(&sections_777, 3, -34, 5), ModernChunk::GRASS);
+    assert_eq!(java_state_at(&sections_777, 3, -33, 5), ModernChunk::AIR);
 
     // Legacy twin: bedrock at Y=0 after the +64 shift.
     let (mask, encoded) = ChunkBuilder::from_chunk(&chunk);

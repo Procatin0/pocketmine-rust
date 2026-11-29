@@ -30,10 +30,11 @@ pub const VERSIONS: &[(i32, &str)] = &[
     (773, "1.21.9"),
     (774, "1.21.11"),
     (775, "26.1"),
+    (777, "26.3"),
 ];
 
 /// Version names in `VERSIONS` order.
-pub const VERSION_NAMES: [&str; 5] = ["1.21.4", "1.21.5", "1.21.9", "1.21.11", "26.1"];
+pub const VERSION_NAMES: [&str; 6] = ["1.21.4", "1.21.5", "1.21.9", "1.21.11", "26.1", "26.3"];
 
 /// Server brand shown in F3 (`Server:`).
 pub const BRAND: &str = "PocketMine";
@@ -69,6 +70,7 @@ fn registry_json(protocol: i32) -> Option<&'static str> {
         773 => Some(include_str!("../resources/registry/773.json")),
         774 => Some(include_str!("../resources/registry/774.json")),
         775 => Some(include_str!("../resources/registry/775.json")),
+        777 => Some(include_str!("../resources/registry/777.json")),
         _ => None,
     }
 }
@@ -80,6 +82,7 @@ fn tags_json(protocol: i32) -> Option<&'static str> {
         773 => Some(include_str!("../resources/tags/773.json")),
         774 => Some(include_str!("../resources/tags/774.json")),
         775 => Some(include_str!("../resources/tags/775.json")),
+        777 => Some(include_str!("../resources/tags/777.json")),
         _ => None,
     }
 }
@@ -91,6 +94,7 @@ fn tag_members_json(protocol: i32) -> Option<&'static str> {
         773 => Some(include_str!("../resources/tag_members/773.json")),
         774 => Some(include_str!("../resources/tag_members/774.json")),
         775 => Some(include_str!("../resources/tag_members/775.json")),
+        777 => Some(include_str!("../resources/tag_members/777.json")),
         _ => None,
     }
 }
@@ -125,7 +129,7 @@ fn packet_id(protocol: i32, key: &str) -> Option<i32> {
     // `config_*` keys are configuration-phase packets; the table below
     // intentionally keeps `config_brand` (clientbound custom_payload, 1)
     // distinct from `config_custom_payload` (serverbound, 2). `update_tags`
-    // is an alias of `tags` (configuration clientbound 13 in 769-775).
+    // is an alias of `tags` (configuration clientbound 13 in 769-775, 14 in 777).
     match (protocol, key) {
         (769, "login_success") => Some(2),
         (769, "join_game") => Some(44),
@@ -412,6 +416,63 @@ fn packet_id(protocol: i32, key: &str) -> Option<i32> {
         (775, "scoreboard_display_objective") => Some(98),
         (775, "reset_score") => Some(79),
 
+        (777, "login_success") => Some(2),
+        (777, "join_game") => Some(50),
+        (777, "position") => Some(73),
+        (777, "map_chunk") => Some(46),
+        (777, "game_state_change") => Some(39),
+        (777, "abilities") => Some(65),
+        (777, "system_chat") => Some(124),
+        (777, "block_change") => Some(8),
+        (777, "unload_chunk") => Some(38),
+        (777, "kick") => Some(32),
+        (777, "keep_alive") => Some(45),
+        (777, "chunk_batch_start") => Some(12),
+        (777, "chunk_batch_finished") => Some(11),
+        (777, "registry_data") => Some(7),
+        (777, "finish_configuration") => Some(3),
+        (777, "feature_flags") => Some(13),
+        (777, "tags") => Some(14),
+        (777, "update_tags") => Some(14),
+        (777, "config_brand") => Some(1),
+        (777, "login_acknowledged") => Some(3),
+        (777, "config_settings") => Some(0),
+        (777, "config_custom_payload") => Some(2),
+        (777, "config_select_known_packs") => Some(7),
+        (777, "config_finish") => Some(3),
+        (777, "chat_message") => Some(9),
+        (777, "chat_command") => Some(7),
+        (777, "sb_position") => Some(30),
+        (777, "sb_position_look") => Some(31),
+        (777, "sb_look") => Some(32),
+        (777, "client_command") => Some(12),
+        (777, "block_dig") => Some(41),
+        (777, "block_place") => Some(66),
+        (777, "entity_action") => Some(42),
+        (777, "player_input") => Some(43),
+        (777, "teleport_confirm") => Some(0),
+        (777, "chunk_batch_received") => Some(11),
+        (777, "player_loaded") => Some(44),
+        (777, "spawn_entity") => Some(1),
+        (777, "rel_entity_move") => Some(54),
+        (777, "entity_move_look") => Some(55),
+        (777, "entity_look") => Some(57),
+        (777, "entity_head_rotation") => Some(85),
+        (777, "entity_destroy") => Some(78),
+        (777, "player_info") => Some(71),
+        (777, "player_remove") => Some(70),
+        (777, "entity_metadata") => Some(101),
+        (777, "entity_teleport") => Some(128),
+        (777, "sync_entity_position") => Some(35),
+        (777, "update_view_position") => Some(96),
+        (777, "update_view_distance") => Some(97),
+        (777, "update_time") => Some(115),
+        (777, "boss_bar") => Some(0x09),
+        (777, "scoreboard_objective") => Some(108),
+        (777, "scoreboard_score") => Some(112),
+        (777, "scoreboard_display_objective") => Some(100),
+        (777, "reset_score") => Some(80),
+
         _ => None,
     }
 }
@@ -507,11 +568,36 @@ fn block_state_by_protocol(protocol: i32, name: &str) -> Option<i32> {
         (775, "snow") => Some(6919),
         (775, "dandelion") => Some(2321),
         (775, "poppy") => Some(2324),
+
+        // 26.3 added poplar woods before bedrock, shifting bedrock..sandstone as well.
+        (777, "bedrock") => Some(88),
+        (777, "water") => Some(89),
+        (777, "sand") => Some(121),
+        (777, "gravel") => Some(127),
+        (777, "gold_ore") => Some(132),
+        (777, "iron_ore") => Some(134),
+        (777, "coal_ore") => Some(136),
+        (777, "oak_log") => Some(140),
+        (777, "spruce_log") => Some(143),
+        (777, "birch_log") => Some(146),
+        (777, "oak_leaves") => Some(294),
+        (777, "spruce_leaves") => Some(322),
+        (777, "birch_leaves") => Some(350),
+        (777, "lapis_ore") => Some(662),
+        (777, "sandstone") => Some(677),
+        (777, "redstone_ore") => Some(8552),
+        (777, "diamond_ore") => Some(6863),
+        (777, "emerald_ore") => Some(11315),
+        (777, "short_grass") => Some(2363),
+        (777, "tall_grass") => Some(14771),
+        (777, "snow") => Some(8589),
+        (777, "dandelion") => Some(3813),
+        (777, "poppy") => Some(3816),
         _ => None,
     }
 }
 
-/// Modern profile for one Java protocol version (769/770/773/774/775).
+/// Modern profile for one Java protocol version (769/770/773/774/775/777).
 #[derive(Debug, Clone, Copy)]
 pub struct ModernProfile {
     /// Protocol number (e.g. 769).
@@ -572,6 +658,7 @@ impl ModernProfile {
             770 => 148,
             773 => 151,
             774 | 775 => 155,
+            777 => 159,
             _ => 147,
         }
     }
@@ -600,12 +687,18 @@ impl ModernProfile {
     }
 
     /// Index of `minecraft:plains` in `minecraft:worldgen/biome`
-    /// (39 in 769-773, 40 in 774-775; 0 is `badlands`).
+    /// (39 in 769-773, 40 in 774-775, 41 in 777; 0 is `badlands`).
     pub fn plains_biome(&self) -> i32 {
         if let Some(cached) = plains_cache().lock().unwrap().get(&self.protocol) {
             return *cached;
         }
-        let mut index = if self.protocol >= 774 { 40 } else { 39 };
+        let mut index = if self.protocol >= 777 {
+            41
+        } else if self.protocol >= 774 {
+            40
+        } else {
+            39
+        };
         if let Some(raw) = registry_json(self.protocol) {
             if let Ok(decoded) = serde_json::from_str::<Value>(raw) {
                 if let Some(regs) = decoded.get("registries").and_then(Value::as_array) {
@@ -877,6 +970,7 @@ mod tests {
             (773, "1.21.9"),
             (774, "1.21.11"),
             (775, "26.1"),
+            (777, "26.3"),
         ] {
             assert!(ModernProfile::supports(proto));
             assert_eq!(ModernProfile::for_protocol(proto).unwrap().name, name);
@@ -887,7 +981,7 @@ mod tests {
         assert!(ModernProfile::new(767).is_err());
         assert_eq!(
             VERSION_NAMES,
-            ["1.21.4", "1.21.5", "1.21.9", "1.21.11", "26.1"]
+            ["1.21.4", "1.21.5", "1.21.9", "1.21.11", "26.1", "26.3"]
         );
     }
 
@@ -905,6 +999,14 @@ mod tests {
             (774, "update_time", 111),
             (775, "join_game", 49),
             (775, "update_time", 113),
+            (777, "join_game", 50),
+            (777, "update_time", 115),
+            (777, "update_tags", 14),
+            (777, "tags", 14),
+            (777, "player_info", 71),
+            (777, "player_remove", 70),
+            (777, "entity_metadata", 101),
+            (777, "map_chunk", 46),
             (769, "config_brand", 1),
             (769, "brand", 1),
             (769, "update_tags", 13),
@@ -951,6 +1053,15 @@ mod tests {
         assert_eq!(p775.block_state("snow"), 6919);
         assert_eq!(p775.block_state("poppy"), 2324);
         assert_eq!(p775.block_state("unknown_block"), 0);
+        let p777 = ModernProfile::for_protocol(777).unwrap();
+        assert_eq!(p777.block_state("bedrock"), 88);
+        assert_eq!(p777.block_state("water"), 89);
+        assert_eq!(p777.block_state("redstone_ore"), 8552);
+        assert_eq!(p777.block_state("short_grass"), 2363);
+        assert_eq!(p777.block_state("tall_grass"), 14771);
+        assert_eq!(p777.block_state("snow"), 8589);
+        assert_eq!(p777.block_state("poppy"), 3816);
+        assert_eq!(p777.block_state("unknown_block"), 0);
     }
 
     #[test]
@@ -973,11 +1084,18 @@ mod tests {
         assert!(p775.sections_have_fluid_count());
         assert_eq!(p775.player_entity_type(), 155);
         assert_eq!(p775.plains_biome(), 40);
+
+        let p777 = ModernProfile::for_protocol(777).unwrap();
+        assert!(p777.sections_have_fluid_count());
+        assert!(p777.spawn_velocity_is_lp_vec3());
+        assert!(!p777.heightmaps_as_nbt());
+        assert_eq!(p777.player_entity_type(), 159);
+        assert_eq!(p777.plains_biome(), 41);
     }
 
     #[test]
     fn brand_payload_vector() {
-        for proto in [769, 770, 773, 774, 775] {
+        for proto in [769, 770, 773, 774, 775, 777] {
             let profile = ModernProfile::for_protocol(proto).unwrap();
             assert_eq!(
                 hex(&profile.brand_payload()),
@@ -1005,7 +1123,11 @@ mod tests {
         assert!(!profile.tag_members("block", "mineable/shovel").is_empty() || true); // gravel check below is version independent
         let shovel = profile.tag_members("block", "mineable/shovel");
         assert!(shovel.contains(&40));
-        assert!(!profile.tag_members("block", "climbable").is_empty());
+        let p777 = ModernProfile::for_protocol(777).unwrap();
+        assert_eq!(p777.tag_members("fluid", "water"), vec![1, 2]);
+        assert_eq!(p777.tag_members("fluid", "lava"), vec![3, 4]);
+        assert!(!p777.tag_members("block", "climbable").is_empty());
+        assert!(!p777.tag_members("block", "mineable/pickaxe").is_empty());
     }
 
     #[test]
@@ -1066,6 +1188,18 @@ mod tests {
             assert_eq!(toffset, tags.len(), "tags payload must be fully consumed");
             assert!(total_members > 100, "member total {proto}");
         }
+        let p777 = ModernProfile::for_protocol(777).unwrap();
+        let regs777 = p777.registry_payloads().unwrap();
+        assert_eq!(regs777.len(), 32, "registry count 777");
+        let mut o777 = 0;
+        assert_eq!(
+            protocol::read_string(&regs777[0], &mut o777).as_deref(),
+            Some("minecraft:worldgen/biome")
+        );
+        assert_eq!(protocol::read_var_int(&regs777[0], &mut o777), Some(67));
+        let tags777 = p777.tags_payload().unwrap();
+        let mut t777 = 0;
+        assert_eq!(protocol::read_var_int(&tags777, &mut t777), Some(12));
     }
 
     #[test]
@@ -1107,6 +1241,9 @@ mod tests {
         // Framed ids match the tables.
         assert_eq!(p769.id("update_time"), 107);
         assert_eq!(p775.id("update_time"), 113);
+        let p777 = ModernProfile::for_protocol(777).unwrap();
+        assert_eq!(p777.id("update_time"), 115);
+        assert_eq!(p777.update_time_payload(6000, true), p775.update_time_payload(6000, true));
         let mut o769 = 0;
         assert_eq!(
             protocol::read_var_int(&p769.update_time_frame(6000, true), &mut o769),

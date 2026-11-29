@@ -341,7 +341,7 @@ impl BossBar {
 
     // ---- Java packets -------------------------------------------------
 
-    /// Java `boss_bar ADD` frame for `protocol` (340/769-775).
+    /// Java `boss_bar ADD` frame for `protocol` (340/769-777).
     pub fn java_add_frame(&self, protocol: i32) -> Option<Vec<u8>> {
         java::add_frame(
             &java::bossbar_uuid(self.actor_id),

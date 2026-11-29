@@ -1116,6 +1116,21 @@ impl PluginHost for ServerPluginHost {
                 let hex: String = payload.iter().map(|byte| format!("{byte:02x}")).collect();
                 Ok(json!({ "subchunks": subchunks, "data": hex }))
             }
+            "world.is_chunk_generated" => {
+                let chunk_x = params
+                    .get("chunk_x")
+                    .or_else(|| params.get("x"))
+                    .and_then(Value::as_i64)
+                    .map(|value| value as i32)
+                    .ok_or_else(|| "missing chunk_x".to_string())?;
+                let chunk_z = params
+                    .get("chunk_z")
+                    .or_else(|| params.get("z"))
+                    .and_then(Value::as_i64)
+                    .map(|value| value as i32)
+                    .ok_or_else(|| "missing chunk_z".to_string())?;
+                Ok(json!({ "generated": self.world.is_chunk_warm(chunk_x, chunk_z) }))
+            }
             // ---- Fase 1 (API de plugins): entidades ----
             // `EntityFactory::create()` + `Entity::spawnToAll()` en PHP. El alta
             // en el mundo es `World::addEntity()`; la difusión a los clientes
@@ -3167,6 +3182,24 @@ mod tests {
         host.call("player.unregister", &json!({ "name": "Steve" }))
             .expect("player.unregister (unknown)");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn world_is_chunk_generated_checks_warm_cache_without_generating() {
+        let (host, _players) = test_host();
+        let cold = host
+            .call("world.is_chunk_generated", &json!({ "chunk_x": 9, "chunk_z": -4 }))
+            .expect("world.is_chunk_generated cold");
+        assert_eq!(cold, json!({ "generated": false }));
+        assert!(!host.world.is_chunk_warm(9, -4));
+
+        let _ = host
+            .call("world.get_chunk", &json!({ "chunk_x": 9, "chunk_z": -4 }))
+            .expect("world.get_chunk");
+        let warm = host
+            .call("world.is_chunk_generated", &json!({ "chunk_x": 9, "chunk_z": -4 }))
+            .expect("world.is_chunk_generated warm");
+        assert_eq!(warm, json!({ "generated": true }));
     }
 }
 

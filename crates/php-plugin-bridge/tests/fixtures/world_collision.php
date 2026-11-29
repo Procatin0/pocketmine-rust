@@ -122,7 +122,8 @@ namespace {
         Bridge::$calls[3][1]['z'],
     ]);
 
-    $check('chunk hash', (1 << 32) | 0xFFFFFFFF, World::chunkHash(1, -1));
+    // PM5 usa el Morton de la extension `morton`; el bridge lo replica en item.php.
+    $check('chunk hash', morton2d_encode(1, -1), World::chunkHash(1, -1));
     $adjacent = $world->getAdjacentChunks(3, -2);
     $check('adjacent count', 8, count($adjacent));
     $check('adjacent center key absent', false, array_key_exists(World::chunkHash(0, 0), $adjacent));

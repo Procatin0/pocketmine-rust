@@ -622,9 +622,14 @@ namespace pocketmine\event {
             'BlockBreakEvent' => \pocketmine\event\block\BlockBreakEvent::class,
             'BlockPlaceEvent' => \pocketmine\event\block\BlockPlaceEvent::class,
             'WorldSaveEvent' => \pocketmine\event\world\WorldSaveEvent::class,
+            'WorldInitEvent' => \pocketmine\event\world\WorldInitEvent::class,
+            'WorldLoadEvent' => \pocketmine\event\world\WorldLoadEvent::class,
+            'WorldUnloadEvent' => \pocketmine\event\world\WorldUnloadEvent::class,
             'SpawnChangeEvent' => \pocketmine\event\world\SpawnChangeEvent::class,
             'WorldDifficultyChangeEvent' => \pocketmine\event\world\WorldDifficultyChangeEvent::class,
             'ChunkLoadEvent' => \pocketmine\event\world\ChunkLoadEvent::class,
+            'ChunkPopulateEvent' => \pocketmine\event\world\ChunkPopulateEvent::class,
+            'ChunkUnloadEvent' => \pocketmine\event\world\ChunkUnloadEvent::class,
             'WorldSoundEvent' => \pocketmine\event\world\WorldSoundEvent::class,
             'WorldParticleEvent' => \pocketmine\event\world\WorldParticleEvent::class,
             'BlockSpreadEvent' => \pocketmine\event\block\BlockSpreadEvent::class,
@@ -1979,6 +1984,35 @@ namespace pocketmine\event\world {
         }
     }
 
+    /** PM `WorldInitEvent`: fired when a world is initialized. */
+    class WorldInitEvent extends WorldEvent
+    {
+        public static function fromArray(array $data): Event
+        {
+            return new static(self::worldFromArray($data));
+        }
+    }
+
+    /** PM `WorldLoadEvent`: fired when a world is loaded. */
+    class WorldLoadEvent extends WorldEvent
+    {
+        public static function fromArray(array $data): Event
+        {
+            return new static(self::worldFromArray($data));
+        }
+    }
+
+    /** PM `WorldUnloadEvent`: fired before a world is unloaded. Cancellable. */
+    class WorldUnloadEvent extends WorldEvent implements Cancellable
+    {
+        public static function fromArray(array $data): Event
+        {
+            $event = new static(self::worldFromArray($data));
+            $event->applyCancelled($data);
+            return $event;
+        }
+    }
+
     /**
      * PM `SpawnChangeEvent`: el spawn del mundo cambió; lleva el anterior.
      */
@@ -2136,6 +2170,101 @@ namespace pocketmine\event\world {
                 'chunk_x' => $this->chunkX,
                 'chunk_z' => $this->chunkZ,
                 'new_chunk' => $this->newChunk,
+                'cancelled' => $this->isCancelled(),
+            ];
+        }
+    }
+
+    /**
+     * PM `ChunkPopulateEvent`: fired after a chunk finishes population.
+     * Non-cancellable.
+     */
+    class ChunkPopulateEvent extends ChunkEvent
+    {
+        public function __construct(
+            World $world,
+            int $chunkX,
+            int $chunkZ,
+            ?\pocketmine\world\Chunk $chunk = null
+        ) {
+            parent::__construct($world, $chunkX, $chunkZ, $chunk);
+        }
+
+        public static function fromArray(array $data): Event
+        {
+            return new static(
+                self::worldFromArray($data),
+                (int)($data['chunk_x'] ?? 0),
+                (int)($data['chunk_z'] ?? 0),
+                null
+            );
+        }
+
+        public function toArray(): array
+        {
+            return [
+                'world' => $this->world->getName(),
+                'chunk_x' => $this->chunkX,
+                'chunk_z' => $this->chunkZ,
+                'cancelled' => $this->isCancelled(),
+            ];
+        }
+    }
+
+    /**
+     * PM `ChunkUnloadEvent`: fired before a chunk is unloaded from memory.
+     * Cancellable.
+     */
+    class ChunkUnloadEvent extends ChunkEvent implements Cancellable
+    {
+        public function __construct(
+            World $world,
+            int $chunkX,
+            int $chunkZ,
+            ?\pocketmine\world\Chunk $chunk = null,
+            private bool $saveChunks = true
+        ) {
+            parent::__construct($world, $chunkX, $chunkZ, $chunk);
+        }
+
+        public function isSaveChunks(): bool
+        {
+            return $this->saveChunks;
+        }
+
+        public function setSaveChunks(bool $saveChunks): void
+        {
+            $this->saveChunks = $saveChunks;
+        }
+
+        public function willSaveChunks(): bool
+        {
+            return $this->saveChunks;
+        }
+
+        public static function fromArray(array $data): Event
+        {
+            $save = array_key_exists('save', $data)
+                ? (bool)$data['save']
+                : (bool)($data['save_chunks'] ?? true);
+            $event = new static(
+                self::worldFromArray($data),
+                (int)($data['chunk_x'] ?? 0),
+                (int)($data['chunk_z'] ?? 0),
+                null,
+                $save
+            );
+            $event->applyCancelled($data);
+            return $event;
+        }
+
+        public function toArray(): array
+        {
+            return [
+                'world' => $this->world->getName(),
+                'chunk_x' => $this->chunkX,
+                'chunk_z' => $this->chunkZ,
+                'save' => $this->saveChunks,
                 'cancelled' => $this->isCancelled(),
             ];
         }

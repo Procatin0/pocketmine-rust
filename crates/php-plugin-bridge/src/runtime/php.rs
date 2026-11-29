@@ -1,6 +1,6 @@
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -11,13 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
 
+use crate::command::CommandSender;
 use crate::context::PluginAction;
 use crate::description::PluginDescription;
 use crate::error::PluginError;
 use crate::event::Event;
 use crate::host::PluginHost;
 use crate::plugin::Plugin;
-use crate::runtime::bootstrap;
+use crate::runtime::{bootstrap, wire};
 
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,7 +56,7 @@ pub struct PhpCommandInfo {
     pub permission: String,
 }
 
-/// A single response line from the PHP worker.
+/// A single response frame/line from the PHP worker.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IpcResponse {
     #[serde(default)]
@@ -84,11 +85,47 @@ pub struct IpcResponse {
     pub pending_tasks: u64,
     #[serde(default)]
     pub data: Option<Value>,
+    #[serde(default)]
+    pub wire: Option<String>,
+    /// Pre-indexed binary payload for `response["event"]` (zero JSON DOM).
+    #[serde(skip)]
+    pub(crate) binary_event: Option<wire::BinaryEventData>,
+}
+
+impl IpcResponse {
+    /// Applies any mutated event fields returned by PHP back onto `event`.
+    pub fn apply_event(&self, event: &mut dyn Event) -> Result<(), PluginError> {
+        if let Some(raw) = &self.binary_event {
+            let mut reader = wire::IgReader::from_parts(
+                &raw.frame,
+                raw.event_offset,
+                raw.strings.clone(),
+                raw.refs.clone(),
+            );
+            return event.apply_wire(&mut reader);
+        }
+        if let Some(value) = &self.event {
+            event.apply_json(value);
+        }
+        Ok(())
+    }
+}
+
+enum WorkerPayload {
+    /// Framed binary `igbinary` packet ready to `write_all` on stdin.
+    BinaryFrame {
+        frame: Vec<u8>,
+        keep_binary_event: bool,
+    },
+    /// Already-formatted NDJSON request line (handshake or fallback mode).
+    JsonLine(Vec<u8>),
+    /// Clean shutdown sentinel.
+    Shutdown,
 }
 
 struct WorkerRequest {
-    action: String,
-    extra: Value,
+    action_label: &'static str,
+    payload: WorkerPayload,
     reply: SyncSender<Result<IpcResponse, PluginError>>,
 }
 
@@ -97,6 +134,7 @@ struct WorkerRequest {
 struct WorkerHandle {
     tx: Arc<Mutex<Option<Sender<WorkerRequest>>>>,
     available: Arc<AtomicBool>,
+    binary_wire: Arc<AtomicBool>,
     host: Arc<RwLock<Option<Arc<dyn PluginHost>>>>,
     runtime_dir: Arc<Mutex<Option<PathBuf>>>,
     worker_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -116,8 +154,13 @@ impl WorkerHandle {
         self.available.load(Ordering::SeqCst)
     }
 
+    fn is_binary_wire(&self) -> bool {
+        self.binary_wire.load(Ordering::Acquire)
+    }
+
     fn mark_unavailable(&self) {
         self.available.store(false, Ordering::SeqCst);
+        self.binary_wire.store(false, Ordering::Release);
         let _ = self.tx.lock().take();
     }
 
@@ -134,7 +177,8 @@ impl WorkerHandle {
             return Ok(true);
         }
 
-        // Serialize concurrent startup attempts.
+        // Serialize concurrent startup attempts across the handshake too so
+        // callers never race ahead of `binary_wire` negotiation.
         let mut tx_guard = self.tx.lock();
 
         if self.is_available() && tx_guard.is_some() {
@@ -143,6 +187,7 @@ impl WorkerHandle {
 
         *tx_guard = None;
         self.available.store(false, Ordering::SeqCst);
+        self.binary_wire.store(false, Ordering::Release);
 
         // Never leave a stale PHP process behind: a previous worker that
         // timed out may still be alive (its thread is blocked reading a
@@ -234,12 +279,22 @@ impl WorkerHandle {
 
         let (sender, receiver) = mpsc::channel::<WorkerRequest>();
         let host = Arc::clone(&self.host);
+        let binary_wire = Arc::clone(&self.binary_wire);
         *self.child_pid.lock() = Some(child.id());
         let stderr_lines_for_worker = Arc::clone(&stderr_lines);
         let join_handle = match std::thread::Builder::new()
             .name("php-plugin-worker".to_string())
-            .spawn(move || run_worker(child, stdin, stdout, receiver, host, stderr_lines_for_worker))
-        {
+            .spawn(move || {
+                run_worker(
+                    child,
+                    stdin,
+                    stdout,
+                    receiver,
+                    host,
+                    stderr_lines_for_worker,
+                    binary_wire,
+                )
+            }) {
             Ok(handle) => handle,
             Err(error) => {
                 return Err(PluginError::PhpRuntime(format!(
@@ -249,30 +304,37 @@ impl WorkerHandle {
             }
         };
 
-        *tx_guard = Some(sender.clone());
-        self.available.store(true, Ordering::SeqCst);
-        drop(tx_guard);
-
         // Keep the join handle so shutdown can wait for the worker thread.
         *self.worker_thread.lock() = Some(join_handle);
 
-        // Handshake: make sure the PHP loop is alive before declaring the
-        // runtime usable.
+        // Handshake: send `ping` on NDJSON advertising `igbinary` capability.
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let ping = WorkerRequest {
-            action: "ping".to_string(),
-            extra: Value::Object(Map::new()),
+            action_label: "ping",
+            payload: WorkerPayload::JsonLine(
+                br#"{"action":"ping","binary_caps":["igbinary"]}"#
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(b'\n'))
+                    .collect(),
+            ),
             reply: reply_tx,
         };
 
         if sender.send(ping).is_err() {
-            self.mark_unavailable();
+            self.available.store(false, Ordering::SeqCst);
+            self.binary_wire.store(false, Ordering::Release);
             return Ok(false);
         }
 
         match reply_rx.recv_timeout(PING_TIMEOUT) {
             Ok(Ok(response)) if response.status == "ok" => {
-                debug!("PHP plugin runtime worker started successfully");
+                *tx_guard = Some(sender);
+                self.available.store(true, Ordering::SeqCst);
+                debug!(
+                    "PHP plugin runtime worker started successfully (wire={})",
+                    if self.is_binary_wire() { "bin-igbinary" } else { "ndjson" }
+                );
                 Ok(true)
             }
             Ok(Ok(response)) => {
@@ -280,47 +342,125 @@ impl WorkerHandle {
                     "PHP worker ping failed with status '{}': {:?}",
                     response.status, response.message
                 );
-                self.mark_unavailable();
+                drop(sender);
+                self.available.store(false, Ordering::SeqCst);
+                self.binary_wire.store(false, Ordering::Release);
                 Ok(false)
             }
             Ok(Err(error)) => {
                 warn!("PHP worker ping failed: {}", error);
-                self.mark_unavailable();
+                drop(sender);
+                self.available.store(false, Ordering::SeqCst);
+                self.binary_wire.store(false, Ordering::Release);
                 Ok(false)
             }
             Err(error) => {
                 warn!("PHP worker ping timed out: {}", error);
-                self.mark_unavailable();
+                drop(sender);
+                self.available.store(false, Ordering::SeqCst);
+                self.binary_wire.store(false, Ordering::Release);
                 Ok(false)
             }
         }
     }
 
-    fn request_sync(&self, action: &str, extra: Value) -> Result<IpcResponse, PluginError> {
+    fn ensure_sender(&self) -> Result<Sender<WorkerRequest>, PluginError> {
         if !self.is_available() && !self.start_sync()? {
             return Err(PluginError::PhpRuntime(
                 "PHP runtime is not available".to_string(),
             ));
         }
 
-        let sender = match self.tx.lock().clone() {
-            Some(sender) => sender,
+        match self.tx.lock().clone() {
+            Some(sender) => Ok(sender),
             None => {
                 self.available.store(false, Ordering::SeqCst);
-                return Err(PluginError::PhpRuntime(
+                self.binary_wire.store(false, Ordering::Release);
+                Err(PluginError::PhpRuntime(
                     "PHP worker channel is closed".to_string(),
-                ));
+                ))
             }
-        };
+        }
+    }
 
+    fn send_payload(
+        &self,
+        action_label: &'static str,
+        payload: WorkerPayload,
+    ) -> Result<IpcResponse, PluginError> {
+        let sender = self.ensure_sender()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let request = WorkerRequest {
-            action: action.to_string(),
-            extra,
+            action_label,
+            payload,
             reply: reply_tx,
         };
 
         if sender.send(request).is_err() {
+            self.mark_unavailable();
+            return Err(PluginError::PhpRuntime(
+                "PHP worker thread is no longer running".to_string(),
+            ));
+        }
+
+        match reply_rx.recv_timeout(REQUEST_TIMEOUT) {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => {
+                self.mark_unavailable();
+                Err(error)
+            }
+            Err(error) => {
+                self.mark_unavailable();
+                Err(PluginError::PhpRuntime(format!(
+                    "Timeout waiting for PHP action '{}': {}",
+                    action_label, error
+                )))
+            }
+        }
+    }
+
+    fn request_sync(&self, action: &str, extra: Value) -> Result<IpcResponse, PluginError> {
+        let sender = self.ensure_sender()?;
+        let payload = if self.is_binary_wire() {
+            let mut frame = Vec::with_capacity(256);
+            wire::begin_frame(&mut frame, wire::FRAME_KIND_REQUEST);
+            {
+                let mut w = wire::IgWriter::new(&mut frame);
+                match &extra {
+                    Value::Object(map) => {
+                        w.write_array_header(map.len() + 1);
+                        w.write_map_entry("action", |w| w.write_str(action));
+                        for (k, v) in map {
+                            w.write_str(k);
+                            w.write_serde(v)?;
+                        }
+                    }
+                    _ => {
+                        w.write_array_header(1);
+                        w.write_map_entry("action", |w| w.write_str(action));
+                    }
+                }
+            }
+            wire::finish_frame(&mut frame, wire::FRAME_KIND_REQUEST)?;
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: action == "dispatch_event",
+            }
+        } else {
+            let mut line = Vec::with_capacity(256);
+            write_action_value_json_line(&mut line, action, &extra)?;
+            WorkerPayload::JsonLine(line)
+        };
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if sender
+            .send(WorkerRequest {
+                action_label: "request",
+                payload,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
             self.mark_unavailable();
             return Err(PluginError::PhpRuntime(
                 "PHP worker thread is no longer running".to_string(),
@@ -342,6 +482,287 @@ impl WorkerHandle {
             }
         }
     }
+
+    fn dispatch_event_request_sync(&self, event: &mut dyn Event) -> Result<IpcResponse, PluginError> {
+        let _ = self.ensure_sender()?;
+        let payload = if self.is_binary_wire() {
+            let mut frame = Vec::with_capacity(512);
+            wire::begin_frame(&mut frame, wire::FRAME_KIND_REQUEST);
+            {
+                let mut w = wire::IgWriter::new(&mut frame);
+                w.write_array_header(3);
+                w.write_map_entry("action", |w| w.write_str("dispatch_event"));
+                w.write_map_entry("event", |w| w.write_str(event.name()));
+                w.write_str("data");
+                event.encode_wire(&mut w)?;
+            }
+            wire::finish_frame(&mut frame, wire::FRAME_KIND_REQUEST)?;
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: true,
+            }
+        } else {
+            #[derive(Serialize)]
+            struct JsonEventReq<'a> {
+                action: &'static str,
+                event: &'a str,
+                data: Value,
+            }
+            let mut line = Vec::with_capacity(512);
+            serde_json::to_writer(
+                &mut line,
+                &JsonEventReq {
+                    action: "dispatch_event",
+                    event: event.name(),
+                    data: event.to_json(),
+                },
+            )?;
+            line.push(b'\n');
+            WorkerPayload::JsonLine(line)
+        };
+        self.send_payload("dispatch_event", payload)
+    }
+
+    fn tick_sync(&self, tick: u64) -> Result<IpcResponse, PluginError> {
+        let _ = self.ensure_sender()?;
+        let payload = if self.is_binary_wire() {
+            let mut frame = Vec::with_capacity(64);
+            wire::begin_frame(&mut frame, wire::FRAME_KIND_REQUEST);
+            {
+                let mut w = wire::IgWriter::new(&mut frame);
+                w.write_array_header(2);
+                w.write_map_entry("action", |w| w.write_str("tick"));
+                w.write_map_entry("tick", |w| w.write_u64(tick));
+            }
+            wire::finish_frame(&mut frame, wire::FRAME_KIND_REQUEST)?;
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: false,
+            }
+        } else {
+            #[derive(Serialize)]
+            struct JsonTickReq {
+                action: &'static str,
+                tick: u64,
+            }
+            let mut line = Vec::with_capacity(48);
+            serde_json::to_writer(
+                &mut line,
+                &JsonTickReq {
+                    action: "tick",
+                    tick,
+                },
+            )?;
+            line.push(b'\n');
+            WorkerPayload::JsonLine(line)
+        };
+        self.send_payload("tick", payload)
+    }
+
+    fn execute_command_sync(
+        &self,
+        sender: &CommandSender,
+        command: &str,
+        args: &[String],
+    ) -> Result<IpcResponse, PluginError> {
+        let _ = self.ensure_sender()?;
+        let payload = if self.is_binary_wire() {
+            let mut frame = Vec::with_capacity(512);
+            wire::begin_frame(&mut frame, wire::FRAME_KIND_REQUEST);
+            {
+                let mut w = wire::IgWriter::new(&mut frame);
+                w.write_array_header(4);
+                w.write_map_entry("action", |w| w.write_str("execute_command"));
+                w.write_str("sender");
+                match sender {
+                    CommandSender::Console => {
+                        w.write_array_header(2);
+                        w.write_map_entry("type", |w| w.write_str("console"));
+                        w.write_map_entry("name", |w| w.write_str("CONSOLE"));
+                    }
+                    CommandSender::Player(player) => {
+                        w.write_array_header(3);
+                        w.write_map_entry("type", |w| w.write_str("player"));
+                        w.write_map_entry("name", |w| w.write_str(&player.name));
+                        w.write_str("player");
+                        player.encode_wire(&mut w)?;
+                    }
+                }
+                w.write_map_entry("command", |w| w.write_str(command));
+                w.write_map_entry("args", |w| w.write_str_slice(args));
+            }
+            wire::finish_frame(&mut frame, wire::FRAME_KIND_REQUEST)?;
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: false,
+            }
+        } else {
+            #[derive(Serialize)]
+            struct JsonCommandReq<'a> {
+                action: &'static str,
+                sender: Value,
+                command: &'a str,
+                args: &'a [String],
+            }
+            let sender_val = match sender {
+                CommandSender::Console => json!({ "type": "console", "name": "CONSOLE" }),
+                CommandSender::Player(player) => json!({
+                    "type": "player",
+                    "name": player.name,
+                    "player": player,
+                }),
+            };
+            let mut line = Vec::with_capacity(512);
+            serde_json::to_writer(
+                &mut line,
+                &JsonCommandReq {
+                    action: "execute_command",
+                    sender: sender_val,
+                    command,
+                    args,
+                },
+            )?;
+            line.push(b'\n');
+            WorkerPayload::JsonLine(line)
+        };
+        self.send_payload("execute_command", payload)
+    }
+
+    fn dispatch_form_response_sync(
+        &self,
+        player: &str,
+        form_id: u32,
+        data: Option<&str>,
+    ) -> Result<IpcResponse, PluginError> {
+        let _ = self.ensure_sender()?;
+        let payload = if self.is_binary_wire() {
+            let mut frame = Vec::with_capacity(256);
+            wire::begin_frame(&mut frame, wire::FRAME_KIND_REQUEST);
+            {
+                let mut w = wire::IgWriter::new(&mut frame);
+                w.write_array_header(4);
+                w.write_map_entry("action", |w| w.write_str("form_response"));
+                w.write_map_entry("player", |w| w.write_str(player));
+                w.write_map_entry("form_id", |w| w.write_u32(form_id));
+                w.write_map_entry("data", |w| match data {
+                    Some(d) => w.write_str(d),
+                    None => w.write_null(),
+                });
+            }
+            wire::finish_frame(&mut frame, wire::FRAME_KIND_REQUEST)?;
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: false,
+            }
+        } else {
+            #[derive(Serialize)]
+            struct JsonFormReq<'a> {
+                action: &'static str,
+                player: &'a str,
+                form_id: u32,
+                data: Option<&'a str>,
+            }
+            let mut line = Vec::with_capacity(256);
+            serde_json::to_writer(
+                &mut line,
+                &JsonFormReq {
+                    action: "form_response",
+                    player,
+                    form_id,
+                    data,
+                },
+            )?;
+            line.push(b'\n');
+            WorkerPayload::JsonLine(line)
+        };
+        self.send_payload("form_response", payload)
+    }
+
+    fn simple_action_sync(&self, action: &'static str) -> Result<IpcResponse, PluginError> {
+        let _ = self.ensure_sender()?;
+        let payload = if self.is_binary_wire() {
+            let mut frame = Vec::with_capacity(48);
+            wire::begin_frame(&mut frame, wire::FRAME_KIND_REQUEST);
+            {
+                let mut w = wire::IgWriter::new(&mut frame);
+                w.write_array_header(1);
+                w.write_map_entry("action", |w| w.write_str(action));
+            }
+            wire::finish_frame(&mut frame, wire::FRAME_KIND_REQUEST)?;
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: false,
+            }
+        } else {
+            #[derive(Serialize)]
+            struct JsonSimpleReq<'a> {
+                action: &'a str,
+            }
+            let mut line = Vec::with_capacity(48);
+            serde_json::to_writer(&mut line, &JsonSimpleReq { action })?;
+            line.push(b'\n');
+            WorkerPayload::JsonLine(line)
+        };
+        self.send_payload(action, payload)
+    }
+
+    fn discover_plugins_sync(&self, dir: &str) -> Result<IpcResponse, PluginError> {
+        let _ = self.ensure_sender()?;
+        let payload = if self.is_binary_wire() {
+            let mut frame = Vec::with_capacity(128);
+            wire::begin_frame(&mut frame, wire::FRAME_KIND_REQUEST);
+            {
+                let mut w = wire::IgWriter::new(&mut frame);
+                w.write_array_header(2);
+                w.write_map_entry("action", |w| w.write_str("discover_plugins"));
+                w.write_map_entry("dir", |w| w.write_str(dir));
+            }
+            wire::finish_frame(&mut frame, wire::FRAME_KIND_REQUEST)?;
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: false,
+            }
+        } else {
+            #[derive(Serialize)]
+            struct JsonDiscoverReq<'a> {
+                action: &'static str,
+                dir: &'a str,
+            }
+            let mut line = Vec::with_capacity(128);
+            serde_json::to_writer(
+                &mut line,
+                &JsonDiscoverReq {
+                    action: "discover_plugins",
+                    dir,
+                },
+            )?;
+            line.push(b'\n');
+            WorkerPayload::JsonLine(line)
+        };
+        self.send_payload("discover_plugins", payload)
+    }
+}
+
+fn write_action_value_json_line(
+    out: &mut Vec<u8>,
+    action: &str,
+    extra: &Value,
+) -> Result<(), PluginError> {
+    out.clear();
+    out.push(b'{');
+    out.extend_from_slice(br#""action":"#);
+    serde_json::to_writer(&mut *out, action)?;
+    if let Value::Object(map) = extra {
+        for (k, v) in map {
+            out.push(b',');
+            serde_json::to_writer(&mut *out, k)?;
+            out.push(b':');
+            serde_json::to_writer(&mut *out, v)?;
+        }
+    }
+    out.push(b'}');
+    out.push(b'\n');
+    Ok(())
 }
 
 /// The IPC bridge managing the persistent PHP worker subprocess.
@@ -349,6 +770,7 @@ impl WorkerHandle {
 pub struct PhpWorker {
     tx: Arc<Mutex<Option<Sender<WorkerRequest>>>>,
     available: Arc<AtomicBool>,
+    binary_wire: Arc<AtomicBool>,
     host: Arc<RwLock<Option<Arc<dyn PluginHost>>>>,
     runtime_dir: Arc<Mutex<Option<PathBuf>>>,
     /// Join handle for the PHP worker thread, kept so shutdown can wait for it.
@@ -370,6 +792,7 @@ impl PhpWorker {
         Self {
             tx: Arc::new(Mutex::new(None)),
             available: Arc::new(AtomicBool::new(false)),
+            binary_wire: Arc::new(AtomicBool::new(false)),
             host: Arc::new(RwLock::new(None)),
             runtime_dir: Arc::new(Mutex::new(None)),
             worker_thread: Arc::new(Mutex::new(None)),
@@ -382,6 +805,7 @@ impl PhpWorker {
         WorkerHandle {
             tx: Arc::clone(&self.tx),
             available: Arc::clone(&self.available),
+            binary_wire: Arc::clone(&self.binary_wire),
             host: Arc::clone(&self.host),
             runtime_dir: Arc::clone(&self.runtime_dir),
             worker_thread: Arc::clone(&self.worker_thread),
@@ -399,6 +823,11 @@ impl PhpWorker {
 
     pub fn is_available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` when the active PHP worker negotiated framed `igbinary` binary IPC.
+    pub fn is_binary_wire(&self) -> bool {
+        self.binary_wire.load(Ordering::Acquire)
     }
 
     /// Path of the generated `bootstrap.php`, if the runtime was started.
@@ -432,6 +861,44 @@ impl PhpWorker {
         self.handle().request_sync(action, extra)
     }
 
+    pub(crate) fn dispatch_event_request_sync(
+        &self,
+        event: &mut dyn Event,
+    ) -> Result<IpcResponse, PluginError> {
+        self.handle().dispatch_event_request_sync(event)
+    }
+
+    pub(crate) fn tick_sync(&self, tick: u64) -> Result<IpcResponse, PluginError> {
+        self.handle().tick_sync(tick)
+    }
+
+    pub(crate) fn execute_command_sync(
+        &self,
+        sender: &CommandSender,
+        command: &str,
+        args: &[String],
+    ) -> Result<IpcResponse, PluginError> {
+        self.handle().execute_command_sync(sender, command, args)
+    }
+
+    pub(crate) fn dispatch_form_response_sync(
+        &self,
+        player: &str,
+        form_id: u32,
+        data: Option<&str>,
+    ) -> Result<IpcResponse, PluginError> {
+        self.handle()
+            .dispatch_form_response_sync(player, form_id, data)
+    }
+
+    pub(crate) fn stop_threads_sync(&self) -> Result<IpcResponse, PluginError> {
+        self.handle().simple_action_sync("stop_threads")
+    }
+
+    pub(crate) fn discover_plugins_sync(&self, dir: &str) -> Result<IpcResponse, PluginError> {
+        self.handle().discover_plugins_sync(dir)
+    }
+
     /// Async wrapper around [`PhpWorker::request_sync`].
     pub async fn send_command(
         &self,
@@ -459,7 +926,7 @@ impl PhpWorker {
             return Ok(Vec::new());
         }
 
-        let response = self.request_sync("list_commands", json!({}))?;
+        let response = self.handle().simple_action_sync("list_commands")?;
         if response.status != "ok" {
             return Ok(Vec::new());
         }
@@ -487,15 +954,7 @@ impl PhpWorker {
             return Ok(Vec::new());
         }
 
-        let response = self
-            .send_command(
-                "dispatch_event",
-                json!({
-                    "event": event.name(),
-                    "data": event.to_json()
-                }),
-            )
-            .await?;
+        let response = self.handle().dispatch_event_request_sync(event)?;
 
         if response.status != "ok" && response.status != "offline" {
             warn!(
@@ -506,9 +965,7 @@ impl PhpWorker {
             );
         }
 
-        if let Some(value) = &response.event {
-            event.apply_json(value);
-        }
+        response.apply_event(event)?;
         if response.cancelled && event.is_cancellable() {
             event.set_cancelled(true);
         }
@@ -546,8 +1003,8 @@ impl PhpWorker {
         if let Some(sender) = self.tx.lock().take() {
             let (reply, _receiver) = mpsc::sync_channel(1);
             let _ = sender.send(WorkerRequest {
-                action: "shutdown".to_string(),
-                extra: Value::Object(Map::new()),
+                action_label: "shutdown",
+                payload: WorkerPayload::Shutdown,
                 reply,
             });
         }
@@ -620,8 +1077,8 @@ impl Drop for PhpWorker {
         if let Some(sender) = self.tx.lock().take() {
             let (reply, _receiver) = mpsc::sync_channel(1);
             let _ = sender.send(WorkerRequest {
-                action: "shutdown".to_string(),
-                extra: Value::Object(Map::new()),
+                action_label: "shutdown",
+                payload: WorkerPayload::Shutdown,
                 reply,
             });
         }
@@ -635,26 +1092,55 @@ fn run_worker(
     receiver: Receiver<WorkerRequest>,
     host: Arc<RwLock<Option<Arc<dyn PluginHost>>>>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    binary_wire: Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(stdout);
-    // Reused encoding buffer for requests and host-call results.
+    // Reused encoding / reading buffers across requests, responses, and host calls.
     let mut out_buf = Vec::with_capacity(4096);
+    let mut read_buf = Vec::with_capacity(4096);
+    let mut line_buf = String::with_capacity(4096);
+    let mut use_binary = false;
 
     while let Ok(request) = receiver.recv() {
-        let mut payload = Map::new();
-        payload.insert("action".to_string(), Value::String(request.action.clone()));
-        if let Value::Object(extra) = request.extra {
-            for (key, value) in extra {
-                payload.insert(key, value);
-            }
-        }
+        let mut keep_binary_event = false;
+        let is_shutdown = matches!(request.payload, WorkerPayload::Shutdown);
 
-        if let Err(error) = write_json_line(&mut stdin, &mut out_buf, &Value::Object(payload)) {
-            let _ = request.reply.send(Err(error));
+        let write_result: Result<(), PluginError> = match request.payload {
+            WorkerPayload::BinaryFrame {
+                frame,
+                keep_binary_event: keep_event,
+            } => {
+                keep_binary_event = keep_event;
+                stdin.write_all(&frame).map_err(PluginError::from)
+            }
+            WorkerPayload::JsonLine(bytes) => stdin.write_all(&bytes).map_err(PluginError::from),
+            WorkerPayload::Shutdown => {
+                if use_binary {
+                    wire::begin_frame(&mut out_buf, wire::FRAME_KIND_REQUEST);
+                    {
+                        let mut w = wire::IgWriter::new(&mut out_buf);
+                        w.write_array_header(1);
+                        w.write_map_entry("action", |w| w.write_str("shutdown"));
+                    }
+                    wire::finish_and_write_frame(&mut stdin, &mut out_buf, wire::FRAME_KIND_REQUEST)
+                } else {
+                    stdin
+                        .write_all(b"{\"action\":\"shutdown\"}\n")
+                        .map_err(PluginError::from)
+                }
+            }
+        };
+
+        if let Err(error) = write_result {
+            let wrapped = PluginError::PhpRuntime(format!(
+                "IPC write failed for '{}': {}",
+                request.action_label, error
+            ));
+            let _ = request.reply.send(Err(wrapped));
             break;
         }
 
-        if request.action == "shutdown" {
+        if is_shutdown {
             let _ = request.reply.send(Ok(IpcResponse {
                 status: "ok".to_string(),
                 ..IpcResponse::default()
@@ -662,7 +1148,36 @@ fn run_worker(
             break;
         }
 
-        let result = read_response(&mut reader, &mut stdin, &host, &stderr_lines, &mut out_buf);
+        let result = if use_binary {
+            read_response_binary(
+                &mut reader,
+                &mut stdin,
+                &host,
+                &stderr_lines,
+                &mut read_buf,
+                &mut out_buf,
+                keep_binary_event,
+            )
+        } else {
+            read_response_ndjson(
+                &mut reader,
+                &mut stdin,
+                &host,
+                &stderr_lines,
+                &mut line_buf,
+                &mut out_buf,
+            )
+        };
+
+        if !use_binary {
+            if let Ok(ref resp) = result {
+                if resp.wire.as_deref() == Some("bin-igbinary") {
+                    use_binary = true;
+                    binary_wire.store(true, Ordering::Release);
+                }
+            }
+        }
+
         let failed = result.is_err();
         let _ = request.reply.send(result);
 
@@ -691,44 +1206,98 @@ fn run_worker(
     let _ = child.wait();
 }
 
-fn read_response(
+fn capture_stderr_details(stderr_lines: &Arc<Mutex<VecDeque<String>>>) -> PluginError {
+    let mut captured = None;
+    for _ in 0..5 {
+        let buf = stderr_lines.lock();
+        let relevant: Vec<String> = buf
+            .iter()
+            .filter(|l| !l.starts_with("[PHP/RUNTIME]") && !l.starts_with("[PHP/BOOTSTRAP]"))
+            .cloned()
+            .collect();
+        if !relevant.is_empty() {
+            captured = Some(relevant.join(" | "));
+            break;
+        }
+        drop(buf);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if captured.is_none() {
+        let buf = stderr_lines.lock();
+        if !buf.is_empty() {
+            captured = Some(buf.iter().cloned().collect::<Vec<_>>().join(" | "));
+        }
+    }
+    let details = match captured {
+        Some(err) => format!("PHP worker terminated: {}", err),
+        None => "PHP worker closed stdout unexpectedly".to_string(),
+    };
+    PluginError::PhpRuntime(details)
+}
+
+fn read_response_binary(
     reader: &mut BufReader<ChildStdout>,
     stdin: &mut ChildStdin,
     host: &RwLock<Option<Arc<dyn PluginHost>>>,
     stderr_lines: &Arc<Mutex<VecDeque<String>>>,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    keep_binary_event: bool,
+) -> Result<IpcResponse, PluginError> {
+    loop {
+        let Some((kind, codec)) = wire::read_frame_into(reader, read_buf)? else {
+            return Err(capture_stderr_details(stderr_lines));
+        };
+        if codec != wire::CODEC_IGBINARY {
+            return Err(PluginError::PhpRuntime(format!(
+                "Unsupported binary IPC codec id: {codec}"
+            )));
+        }
+
+        match kind {
+            wire::FRAME_KIND_HOST_CALL => {
+                let req = wire::decode_host_call_igbinary(read_buf)?;
+                let host = host.read().clone();
+                let result = match host {
+                    Some(host) => host.call(&req.method, &req.params),
+                    None => Err("No plugin host installed".to_string()),
+                };
+                wire::encode_host_result_frame(out_buf, req.id, &result)?;
+                stdin.write_all(out_buf)?;
+            }
+            wire::FRAME_KIND_HOST_RESULT => {
+                debug!("Ignoring unsolicited binary host_result from PHP worker");
+            }
+            wire::FRAME_KIND_RESPONSE => {
+                let response = wire::decode_ipc_response_from_frame(read_buf, keep_binary_event)?;
+                if response.status == "fatal_error" {
+                    let msg = response
+                        .message
+                        .unwrap_or_else(|| "PHP fatal error".to_string());
+                    return Err(PluginError::PhpRuntime(format!("PHP fatal error: {}", msg)));
+                }
+                return Ok(response);
+            }
+            other => {
+                debug!("Ignoring unknown binary IPC frame kind {other}");
+            }
+        }
+    }
+}
+
+fn read_response_ndjson(
+    reader: &mut BufReader<ChildStdout>,
+    stdin: &mut ChildStdin,
+    host: &RwLock<Option<Arc<dyn PluginHost>>>,
+    stderr_lines: &Arc<Mutex<VecDeque<String>>>,
+    line: &mut String,
     out_buf: &mut Vec<u8>,
 ) -> Result<IpcResponse, PluginError> {
     loop {
-        let mut line = String::new();
-        let bytes = reader.read_line(&mut line)?;
+        line.clear();
+        let bytes = reader.read_line(line)?;
         if bytes == 0 {
-            // Give stderr reader thread a short window to capture trailing error lines.
-            let mut captured = None;
-            for _ in 0..5 {
-                let buf = stderr_lines.lock();
-                let relevant: Vec<String> = buf
-                    .iter()
-                    .filter(|l| !l.starts_with("[PHP/RUNTIME]") && !l.starts_with("[PHP/BOOTSTRAP]"))
-                    .cloned()
-                    .collect();
-                if !relevant.is_empty() {
-                    captured = Some(relevant.join(" | "));
-                    break;
-                }
-                drop(buf);
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            if captured.is_none() {
-                let buf = stderr_lines.lock();
-                if !buf.is_empty() {
-                    captured = Some(buf.iter().cloned().collect::<Vec<_>>().join(" | "));
-                }
-            }
-            let details = match captured {
-                Some(err) => format!("PHP worker terminated: {}", err),
-                None => "PHP worker closed stdout unexpectedly".to_string(),
-            };
-            return Err(PluginError::PhpRuntime(details));
+            return Err(capture_stderr_details(stderr_lines));
         }
 
         let trimmed = line.trim();
@@ -736,11 +1305,6 @@ fn read_response(
             continue;
         }
 
-        // Control lines are the only ones carrying a top-level `type`
-        // (`{"type":"host_call",...}`); the runtime writes every response
-        // starting with `{"status"`. Checking the prefix keeps the response
-        // path to a single JSON pass: parsing to `Value` and then walking that
-        // DOM into `IpcResponse` built a whole tree per tick/event for nothing.
         if trimmed.as_bytes().starts_with(b"{\"type\"") {
             let value: Value = match serde_json::from_str(trimmed) {
                 Ok(value) => value,
@@ -753,11 +1317,10 @@ fn read_response(
             };
             match value.get("type").and_then(Value::as_str) {
                 Some("host_call") => {
-                    handle_host_call(&value, stdin, host, out_buf)?;
+                    handle_host_call_ndjson(&value, stdin, host, out_buf)?;
                     continue;
                 }
                 Some("host_result") => {
-                    // Late/unsolicited result from an earlier call; ignore it.
                     debug!("Ignoring unsolicited host_result from PHP worker");
                     continue;
                 }
@@ -786,57 +1349,40 @@ fn read_response(
     }
 }
 
-fn handle_host_call(
+fn handle_host_call_ndjson(
     value: &Value,
     stdin: &mut ChildStdin,
     host: &RwLock<Option<Arc<dyn PluginHost>>>,
     out_buf: &mut Vec<u8>,
 ) -> Result<(), PluginError> {
-    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    let id = value.get("id").unwrap_or(&Value::Null);
     let method = value
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    let params = value.get("params").unwrap_or(&Value::Null);
 
     let host = host.read().clone();
     let result = match host {
-        Some(host) => host.call(method, &params),
+        Some(host) => host.call(method, params),
         None => Err("No plugin host installed".to_string()),
     };
 
-    let response = match result {
-        Ok(result) => json!({
-            "type": "host_result",
-            "id": id,
-            "ok": true,
-            "result": result
-        }),
-        Err(error) => json!({
-            "type": "host_result",
-            "id": id,
-            "ok": false,
-            "error": error
-        }),
-    };
-
-    write_json_line(stdin, out_buf, &response)
-}
-
-/// Encode `value` into `buffer` and write it as one line.
-///
-/// The buffer is reused across requests (no `String` per message) and the
-/// newline is appended before a single `write_all`, so each message costs one
-/// syscall instead of two (`ChildStdin` is unbuffered: `flush` was a no-op).
-fn write_json_line(
-    stdin: &mut ChildStdin,
-    buffer: &mut Vec<u8>,
-    value: &Value,
-) -> Result<(), PluginError> {
-    buffer.clear();
-    serde_json::to_writer(&mut *buffer, value)?;
-    buffer.push(b'\n');
-    stdin.write_all(buffer)?;
+    out_buf.clear();
+    out_buf.extend_from_slice(br#"{"type":"host_result","id":"#);
+    serde_json::to_writer(&mut *out_buf, id)?;
+    match result {
+        Ok(res) => {
+            out_buf.extend_from_slice(br#","ok":true,"result":"#);
+            serde_json::to_writer(&mut *out_buf, &res)?;
+        }
+        Err(err) => {
+            out_buf.extend_from_slice(br#","ok":false,"error":"#);
+            serde_json::to_writer(&mut *out_buf, &err)?;
+        }
+    }
+    out_buf.extend_from_slice(b"}\n");
+    stdin.write_all(out_buf)?;
     Ok(())
 }
 

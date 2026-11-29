@@ -26,6 +26,17 @@ namespace pocketmine\runtime {
          * en cada respuesta/host_call y los notices se acumulan al apagar.
          */
         private static bool $ipcBroken = false;
+        private static bool $binaryWire = false;
+        /** @var array{0:int, 1:string}|null */
+        public static ?array $pendingFrame = null;
+
+        public const FRAME_MAGIC = 'PM';
+        public const FRAME_KIND_REQUEST = 1;
+        public const FRAME_KIND_RESPONSE = 2;
+        public const FRAME_KIND_HOST_CALL = 3;
+        public const FRAME_KIND_HOST_RESULT = 4;
+        public const CODEC_IGBINARY = 1;
+        private const MAX_FRAME_BYTES = 67108864;
 
         /** @var array<string, PluginBase> lowercase name => plugin */
         private static array $plugins = [];
@@ -37,6 +48,29 @@ namespace pocketmine\runtime {
             fwrite(STDERR, '[PHP/RUNTIME] Runtime ready' . PHP_EOL);
 
             while (!self::$shutdown && !self::$ipcBroken) {
+                if (self::$binaryWire) {
+                    $frame = self::readFrame();
+                    if ($frame === null) {
+                        break;
+                    }
+                    [$kind, $payload] = $frame;
+                    if ($kind !== self::FRAME_KIND_REQUEST) {
+                        self::log('Ignoring unexpected binary frame kind ' . $kind);
+                        continue;
+                    }
+                    $request = @igbinary_unserialize($payload);
+                    if (!is_array($request)) {
+                        self::write([
+                            'status' => 'error',
+                            'message' => 'Invalid igbinary request',
+                            'actions' => [],
+                        ]);
+                        continue;
+                    }
+                    self::handleRequest($request);
+                    continue;
+                }
+
                 $line = Bridge::$pendingResponse;
                 if ($line !== null) {
                     Bridge::$pendingResponse = null;
@@ -55,6 +89,73 @@ namespace pocketmine\runtime {
                 }
                 self::handleLine($line);
             }
+        }
+
+        public static function isBinaryWire(): bool
+        {
+            return self::$binaryWire;
+        }
+
+        private static function readExact(mixed $stream, int $len): ?string
+        {
+            if ($len <= 0) {
+                return '';
+            }
+            $first = @fread($stream, $len);
+            if ($first === false || $first === '') {
+                return null;
+            }
+            $got = strlen($first);
+            if ($got === $len) {
+                return $first;
+            }
+            $buf = $first;
+            $remaining = $len - $got;
+            while ($remaining > 0) {
+                $chunk = @fread($stream, $remaining);
+                if ($chunk === false || $chunk === '') {
+                    return null;
+                }
+                $buf .= $chunk;
+                $remaining -= strlen($chunk);
+            }
+            return $buf;
+        }
+
+        /** @return array{0:int, 1:string}|null */
+        public static function readFrame(): ?array
+        {
+            if (self::$pendingFrame !== null) {
+                $frame = self::$pendingFrame;
+                self::$pendingFrame = null;
+                return $frame;
+            }
+            if (!defined('STDIN') || !is_resource(STDIN)) {
+                return null;
+            }
+            $hdr = self::readExact(STDIN, 8);
+            if ($hdr === null) {
+                return null;
+            }
+            if ($hdr[0] !== 'P' || $hdr[1] !== 'M') {
+                self::log('Corrupt binary IPC frame magic: ' . bin2hex($hdr));
+                self::$ipcBroken = true;
+                Bridge::markBroken();
+                return null;
+            }
+            $meta = unpack('Ckind/Ccodec/Vlen', substr($hdr, 2, 6));
+            $len = (int)$meta['len'];
+            if ($len > self::MAX_FRAME_BYTES) {
+                self::log('Incoming binary IPC frame too large: ' . $len);
+                self::$ipcBroken = true;
+                Bridge::markBroken();
+                return null;
+            }
+            $payload = $len > 0 ? self::readExact(STDIN, $len) : '';
+            if ($payload === null) {
+                return null;
+            }
+            return [(int)$meta['kind'], $payload];
         }
 
         public static function initialize(): void
@@ -81,11 +182,17 @@ namespace pocketmine\runtime {
                         $error['line']
                     );
                     if (!self::$ipcBroken && defined('STDOUT') && is_resource(STDOUT)) {
-                        @fwrite(STDOUT, json_encode([
+                        $errPayload = [
                             'status' => 'fatal_error',
                             'message' => $msg,
-                        ]) . "\n");
-                        @fflush(STDOUT);
+                            'actions' => [],
+                        ];
+                        if (self::$binaryWire) {
+                            self::writeFrame(self::FRAME_KIND_RESPONSE, $errPayload);
+                        } else {
+                            @fwrite(STDOUT, json_encode($errPayload) . "\n");
+                            @fflush(STDOUT);
+                        }
                     }
                     fwrite(STDERR, '[PHP/FATAL] ' . $msg . PHP_EOL);
                 }
@@ -171,7 +278,11 @@ namespace pocketmine\runtime {
                 self::write(['status' => 'error', 'message' => 'Invalid JSON request', 'actions' => []]);
                 return;
             }
+            self::handleRequest($request);
+        }
 
+        private static function handleRequest(array $request): void
+        {
             $type = (string)($request['type'] ?? '');
             $action = (string)($request['action'] ?? '');
 
@@ -198,6 +309,14 @@ namespace pocketmine\runtime {
             $payload['actions'] = self::collectActions();
 
             self::write($payload);
+
+            if (!self::$binaryWire && $action === 'ping' && ($payload['wire'] ?? null) === 'bin-igbinary') {
+                self::$binaryWire = true;
+                Bridge::setBinaryWire(true);
+                if (defined('STDIN') && is_resource(STDIN)) {
+                    @stream_set_read_buffer(STDIN, 0);
+                }
+            }
 
             if ($action === 'shutdown') {
                 self::$shutdown = true;
@@ -226,7 +345,17 @@ namespace pocketmine\runtime {
 
         private static function actionPing(array $request): array
         {
-            return ['status' => 'ok', 'data' => 'pong'];
+            $response = ['status' => 'ok', 'data' => 'pong'];
+            $caps = $request['binary_caps'] ?? null;
+            if (
+                is_array($caps)
+                && in_array('igbinary', $caps, true)
+                && function_exists('igbinary_serialize')
+                && function_exists('igbinary_unserialize')
+            ) {
+                $response['wire'] = 'bin-igbinary';
+            }
+            return $response;
         }
 
         private static function actionDiscoverPlugins(array $request): array
@@ -945,8 +1074,43 @@ namespace pocketmine\runtime {
             return ($contents === false || $contents === '') ? null : $contents;
         }
 
+        public static function writeFrame(int $kind, array $payload): bool
+        {
+            if (self::$ipcBroken) {
+                return false;
+            }
+            if (!defined('STDOUT') || !is_resource(STDOUT)) {
+                self::$ipcBroken = true;
+                Bridge::markBroken();
+                return false;
+            }
+            $bin = @igbinary_serialize($payload);
+            if (!is_string($bin)) {
+                $bin = @igbinary_serialize([
+                    'status' => 'error',
+                    'message' => 'Failed to encode binary response',
+                    'actions' => [],
+                ]);
+                if (!is_string($bin)) {
+                    return false;
+                }
+            }
+            $frame = pack('a2CCV', self::FRAME_MAGIC, $kind, self::CODEC_IGBINARY, strlen($bin)) . $bin;
+            $written = @fwrite(STDOUT, $frame);
+            if ($written === false || $written !== strlen($frame) || !@fflush(STDOUT)) {
+                self::$ipcBroken = true;
+                Bridge::markBroken();
+                return false;
+            }
+            return true;
+        }
+
         private static function write(array $payload): void
         {
+            if (self::$binaryWire) {
+                self::writeFrame(self::FRAME_KIND_RESPONSE, $payload);
+                return;
+            }
             if (self::$ipcBroken) {
                 return;
             }
@@ -998,6 +1162,7 @@ namespace pocketmine\runtime {
         public static ?string $pendingResponse = null;
         private static bool $active = false;
         private static bool $broken = false;
+        private static bool $binaryWire = false;
 
         public static function isActive(): bool
         {
@@ -1007,6 +1172,11 @@ namespace pocketmine\runtime {
         public static function setActive(bool $active): void
         {
             self::$active = $active;
+        }
+
+        public static function setBinaryWire(bool $enabled): void
+        {
+            self::$binaryWire = $enabled;
         }
 
         /**
@@ -1036,6 +1206,47 @@ namespace pocketmine\runtime {
             }
 
             $id = self::$nextId++;
+
+            if (self::$binaryWire) {
+                if (!Runtime::writeFrame(Runtime::FRAME_KIND_HOST_CALL, [
+                    'type' => 'host_call',
+                    'id' => $id,
+                    'method' => $method,
+                    'params' => $params,
+                ])) {
+                    self::markBroken();
+                    return null;
+                }
+
+                while (true) {
+                    $frame = Runtime::readFrame();
+                    if ($frame === null) {
+                        Runtime::$pendingFrame = null;
+                        return null;
+                    }
+                    [$kind, $payload] = $frame;
+                    if ($kind === Runtime::FRAME_KIND_HOST_RESULT) {
+                        $decoded = @igbinary_unserialize($payload);
+                        if (!is_array($decoded)) {
+                            continue;
+                        }
+                        if ((int)($decoded['id'] ?? -1) === $id) {
+                            if (($decoded['ok'] ?? false) === true) {
+                                return $decoded['result'] ?? null;
+                            }
+                            @fwrite(STDERR, '[PHP/BRIDGE] Host call ' . $method . ' failed: '
+                                . (string)($decoded['error'] ?? 'unknown error') . PHP_EOL);
+                            return null;
+                        }
+                        continue;
+                    }
+                    Runtime::$pendingFrame = $frame;
+                    break;
+                }
+
+                return null;
+            }
+
             $request = json_encode([
                 'type' => 'host_call',
                 'id' => $id,

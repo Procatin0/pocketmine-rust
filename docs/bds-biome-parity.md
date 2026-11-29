@@ -23,10 +23,16 @@
 
    | semilla | columnas | coincide | % |
    |---|---|---|---|
-   | 0 | 6.912 | 6.407 | 92,69 % |
-   | 1 | 4.864 | 4.228 | 86,92 % |
-   | 42 | 9.216 | 8.226 | 89,26 % |
-   | 12345 | 11.264 | 10.949 | 97,20 % |
+   | 0 | 6.912 | 6.059 | 87,66 % |
+   | 1 | 4.864 | 3.992 | 82,07 % |
+   | 42 | 9.216 | 8.198 | 88,95 % |
+   | 12345 | 11.264 | 10.834 | 96,18 % |
+
+   Configuración de esta medida: `examples/biome_bedrock <semilla> 64`,
+   columna a columna contra los `runs`, el 23-11-2026. Los porcentajes
+   anteriores (92,69 / 86,92 / 89,26 / 97,20) ya no se reproducen con ese
+   ejemplo. El muestreo no depende de `y`: en la semilla 0, 63, 64, 65, 70
+   y 72 dan el mismo resultado.
 
    Son los mismos porcentajes que daba `bds-probe compare --impl java` contra
    la base LevelDB, ahora reproducibles solo con los ficheros versionados

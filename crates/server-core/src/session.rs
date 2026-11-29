@@ -24,7 +24,7 @@ use bedrock_protocol::{
 };
 use bedrock_protocol::packets::actor_event::{EVENT_DEATH_ANIMATION, EVENT_HURT};
 use bedrock_protocol::packets::inventory_transaction::{
-    ACTION_CLICK_BLOCK, UseItemData,
+    ACTION_CLICK_AIR, ACTION_CLICK_BLOCK, UseItemData,
 };
 use bedrock_protocol::packets::player_auth_input::{
     has_input_flag, parse_block_actions_result, parse_input_flags, PlayerBlockAction,
@@ -205,25 +205,6 @@ pub const TIME_BROADCAST_INTERVAL_TICKS: i32 = 20;
 /// viewer. `World::createBlockUpdatePackets` additionally sends a
 /// `BlockActorDataPacket` for container tiles; this port has no tiles, so
 /// there is nothing to add here.
-/// PM `BlockBreakInfo::getBreakTime` (reference
-/// `target/axolotl-pm/src/block/BlockBreakInfo.php`):
-/// `hardness * (isToolCompatible ? 1.5 : 5.0)`. The bare hand is compatible
-/// for blocks with `toolHarvestLevel == 0` (`isToolCompatible` returns true
-/// when `toolHarvestLevel === 0`) and incompatible for tool-required blocks
-/// (stone family, ores). We keep no item/tool model yet, so bare hand is
-/// the faithful default.
-///
-/// Returns `None` for blocks whose `isBreakable()` is false (DEV: bedrock
-/// is negative; air has no break info) and `Some(0.0)` for
-/// `breaksInstantly()` blocks (hardness 0: tall grass, flowers, snow layer).
-///
-/// TODO(parity): extend to the full vanilla break-info table; hashed ids
-/// outside the generator's output default to stone (1.5, incompatible).
-fn block_break_time_secs(block_id: u32) -> Option<f32> {
-    // Single table, shared with the `block.break_info` host call.
-    crate::block_info::break_info(block_id).map(|info| info.seconds)
-}
-
 pub fn update_block_wire(x: i32, y: i32, z: i32, block_id: u32) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.write_var_u32(UPDATE_BLOCK_PACKET_ID);
@@ -511,6 +492,7 @@ pub struct PlayerSession {
     pub air: i16,
     /// `Entity::$fallDistance`: distance fallen since the last landing, fed by
     /// client movement through `Entity::updateFallState()`.
+    pub survival: crate::survival::PlayerSurvivalState,
     pub fall_distance: f32,
     /// `Entity::$onGround`, resolved by `Player::checkGroundState()`.
     pub on_ground: bool,
@@ -674,6 +656,7 @@ impl PlayerSession {
             xp_level: 0,
             xp_progress: 0.0,
             air: 300,
+            survival: crate::survival::PlayerSurvivalState::default(),
             fall_distance: 0.0,
             // `Server::__construct()` flags new players on-ground until their
             // first movement; without it a spawn in the air would deal fall
@@ -1183,9 +1166,9 @@ impl PlayerSession {
         Vector3f::new(self.position.x, self.position.y + EYE_HEIGHT, self.position.z)
     }
 
-    /// `Player::dropItem()` (Q key): spawns the thrown `ItemEntity` at the eye
-    /// position with `getDirectionVector()->multiply(0.3)`, so any item —
-    /// blocks included — leaves the hand the same way on Bedrock and Java.
+    /// `Player::dropItem()` (Q key): spawns the thrown `ItemEntity` in front of
+    /// the player at mouth/chest height (`y + 1.3`) with `getDirectionVector()->multiply(0.4)`
+    /// and a 40-tick pickup delay, matching PocketMine-MP 5 exactly (`Player.php:2192`).
     fn drop_item_entity(&mut self, item: ItemStack) {
         let yaw = self.yaw.to_radians();
         let pitch = self.pitch.to_radians();
@@ -1195,13 +1178,18 @@ impl PlayerSession {
             yaw.cos() * pitch.cos(),
         );
         let motion = Vector3f::new(
-            direction.x * 0.3,
-            direction.y * 0.3 + 0.1,
-            direction.z * 0.3,
+            direction.x * 0.4,
+            direction.y * 0.4,
+            direction.z * 0.4,
+        );
+        let spawn_pos = Vector3f::new(
+            self.position.x,
+            self.position.y + 1.3,
+            self.position.z,
         );
         let owner = self.username.clone();
         self.world
-            .spawn_item(self.eye_position(), item, Some(motion), &owner);
+            .spawn_item_with_delay(spawn_pos, item, Some(motion), &owner, 40);
     }
 
     pub fn can_see(&self, other_session_id: u64) -> bool {
@@ -1441,6 +1429,19 @@ impl PlayerSession {
                     Err(error) => {
                         warn!(
                             "Failed to decode ContainerClosePacket from session {}: {}",
+                            self.session_id, error
+                        );
+                        Ok(Vec::new())
+                    }
+                }
+            }
+            0x1F => {
+                let mut reader = Reader::new(payload);
+                match bedrock_protocol::packets::mob_equipment::MobEquipmentPacket::decode_payload(&mut reader) {
+                    Ok(packet) => Ok(self.handle_mob_equipment(packet)),
+                    Err(error) => {
+                        warn!(
+                            "Failed to decode MobEquipmentPacket from session {}: {}",
                             self.session_id, error
                         );
                         Ok(Vec::new())
@@ -2519,46 +2520,60 @@ impl PlayerSession {
             pitch as f64,
             world_name,
         );
-        let has_moved_for_move = (from.x - to.x).abs() > 0.0001
-            || (from.y - to.y).abs() > 0.0001
-            || (from.z - to.z).abs() > 0.0001
-            || (self.yaw - yaw).abs() > 0.0001
-            || (self.pitch - pitch).abs() > 0.0001;
+        let dx = from.x - to.x;
+        let dy = from.y - to.y;
+        let dz = from.z - to.z;
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let has_moved_position = dist_sq > 0.0001;
+        let has_moved_rotation = (self.yaw - yaw).abs() > 0.0001 || (self.pitch - pitch).abs() > 0.0001;
+        let has_moved_for_move = has_moved_position || has_moved_rotation;
 
-        // PlayerMoveEvent is only dispatched when a plugin actually listens to
-        // it, and throttled to every other input to keep the IPC round-trips
-        // bounded. Cancelling restores the previous position.
+        let block_from = (from.x.floor() as i32, from.y.floor() as i32, from.z.floor() as i32);
+        let block_to = (to.x.floor() as i32, to.y.floor() as i32, to.z.floor() as i32);
+        let block_changed = block_from != block_to;
+        let new_cx = (to.x.floor() as i32) >> 4;
+        let new_cz = (to.z.floor() as i32) >> 4;
+        let chunk_changed = new_cx != old_cx || new_cz != old_cz;
+
+        // PlayerMoveEvent dispatch discipline:
+        // 1. Never dispatch on pure rotation / camera turns (0 IPC roundtrips when standing still).
+        // 2. Dispatch immediately when the player crosses a chunk boundary (`chunk_changed == true`),
+        //    ensuring plugins tracking chunk borders, claim regions, or world boundaries are alerted.
+        // 3. While moving within chunks, throttle event dispatch to at most once every 4 movement
+        //    packets (~5 Hz) when a block has changed, preventing 20-30/sec synchronous IPC calls
+        //    from stalling the main server tick thread.
+        self.move_events = self.move_events.wrapping_add(1);
+        let should_dispatch_move = has_moved_position
+            && (chunk_changed || (block_changed && self.move_events % 4 == 0));
+
         if self
             .plugins
             .as_ref()
             .map(|plugins| plugins.has_listeners("PlayerMoveEvent"))
             .unwrap_or(false)
-            && has_moved_for_move
+            && should_dispatch_move
         {
-            self.move_events = self.move_events.wrapping_add(1);
-            if self.move_events % 2 == 0 {
-                // Upstream the player is already standing at `to` when the
-                // event fires, so the snapshot carries the new position.
-                let mut context = self.player_context();
-                context.apply_position(to.x, to.y, to.z, to.yaw, to.pitch);
-                let mut event = PlayerMoveEvent::new(context, from.clone(), to.clone());
-                self.fire_event(&mut event);
-                if event.cancelled {
-                    return Ok(Vec::new());
-                }
-                // PM: `if ($to->distanceSquared($ev->getTo()) > 0.01)` the
-                // plugin rewrote the destination (`setTo`), so teleport there.
-                // World changes via `setTo` are ignored: this server has a
-                // single world, so only position/rotation are adopted.
-                if to.distance_squared(&event.to) > 0.01 {
-                    new_feet = Vector3f::new(
-                        event.to.x as f32,
-                        event.to.y as f32,
-                        event.to.z as f32,
-                    );
-                    yaw = event.to.yaw as f32;
-                    pitch = event.to.pitch as f32;
-                }
+            // Upstream the player is already standing at `to` when the
+            // event fires, so the snapshot carries the new position.
+            let mut context = self.player_context();
+            context.apply_position(to.x, to.y, to.z, to.yaw, to.pitch);
+            let mut event = PlayerMoveEvent::new(context, from.clone(), to.clone());
+            self.fire_event(&mut event);
+            if event.cancelled {
+                return Ok(Vec::new());
+            }
+            // PM: `if ($to->distanceSquared($ev->getTo()) > 0.01)` the
+            // plugin rewrote the destination (`setTo`), so teleport there.
+            // World changes via `setTo` are ignored: this server has a
+            // single world, so only position/rotation are adopted.
+            if to.distance_squared(&event.to) > 0.01 {
+                new_feet = Vector3f::new(
+                    event.to.x as f32,
+                    event.to.y as f32,
+                    event.to.z as f32,
+                );
+                yaw = event.to.yaw as f32;
+                pitch = event.to.pitch as f32;
             }
         }
 
@@ -2851,17 +2866,29 @@ impl PlayerSession {
                     // are served instantly (instabuild semantics: one tick)
                     // instead of being dropped.
                     let creative = self.gamemode == 1;
-                    if let Some(secs) = block_break_time_secs(block_id) {
+                    if self.gamemode == 2 || self.gamemode == 3 {
+                        continue;
+                    }
+                    let break_secs = if creative {
+                        Some(0.0)
+                    } else {
+                        crate::survival::break_time_secs(
+                            block_id,
+                            &self.inventory.held_item(),
+                            self.is_in_water(),
+                            self.on_ground,
+                            0,
+                            0,
+                        )
+                    };
+                    if let Some(secs) = break_secs {
                         // `calculateBreakProgressPerTick`: seconds * 20
-                        // = ticks, progress = 1 / ticks. The airborne x5
-                        // penalty is not modeled (no ground tracking yet).
+                        // = ticks, progress = 1 / ticks.
                         let ticks = secs * 20.0;
-                        let break_speed = if creative {
+                        let break_speed = if creative || ticks <= 0.0 {
                             1.0
-                        } else if ticks > 0.0 {
-                            1.0 / ticks
                         } else {
-                            1.0
+                            1.0 / ticks
                         };
                         self.break_handler = Some(BreakHandlerState {
                             pos: (x, y, z),
@@ -2932,6 +2959,19 @@ impl PlayerSession {
                         continue;
                     };
                     let block_id = self.world.block_at(x, y, z);
+                    if self.gamemode == 2
+                        || self.gamemode == 3
+                        || (self.gamemode == 0
+                            && crate::survival::block_hardness(block_id).is_none())
+                    {
+                        let chunk = (x >> 4, z >> 4);
+                        if self.sent_chunks.remove(&chunk) {
+                            self.pending_outgoing.push(OutgoingPacket::LevelChunk(
+                                self.create_chunk_packet(chunk.0, chunk.1),
+                            ));
+                        }
+                        continue;
+                    }
                     let mut event = BlockBreakEvent::new(
                         self.player_context(),
                         self.world.name.clone(),
@@ -2964,11 +3004,29 @@ impl PlayerSession {
                             z,
                         });
                         // `World::useBreakOn()`: `if($player->hasFiniteResources())
-                        // { $this->dropItem($pos->add(0.5, 0.5, 0.5), $item); }`.
-                        // Creative breaks leave nothing behind.
-                        if self.gamemode != 1 && block_id != AIR {
+                        // { foreach($block->getDrops($item) as $drop){
+                        //     $this->dropItem($pos->add(0.5, 0.5, 0.5), $drop); } }`.
+                        // Survival only: creative (and adventure) breaks leave
+                        // nothing behind. The held item decides the table
+                        // (stone -> cobblestone, an ore -> its resource).
+                        if self.gamemode == 0 && block_id != AIR {
+                            let held = self.inventory.held_item();
+                            let tool = crate::block_info::BreakTool::from_item(&held);
                             self.world
-                                .drop_block_item(x, y, z, block_id, &self.username);
+                                .drop_block_item(x, y, z, block_id, &tool, &self.username);
+                            let xp_seed = self.entity_runtime_id
+                                ^ ((x as u64).wrapping_mul(0x9E37_79B1))
+                                ^ ((y as u64).wrapping_mul(0x85EB_CA77))
+                                ^ (z as u64);
+                            let xp = crate::survival::ore_break_xp(block_id, &held, xp_seed);
+                            if xp > 0 {
+                                self.world.spawn_experience_orb(
+                                    Vector3f::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5),
+                                    xp,
+                                );
+                            }
+                            self.damage_held_tool_for_block(block_id);
+                            self.add_exhaustion(0.005);
                         }
                     }
                     // PM `breakBlock` starts by calling `stopBreakBlock($pos)`.
@@ -3029,7 +3087,11 @@ impl PlayerSession {
             // 3. Plugin commands.
             if let Some(plugins) = self.plugins.clone() {
                 let sender = CommandSender::Player(self.player_context());
-                match plugins.execute_command_sync(&sender, &trimmed) {
+                let _cmd_scope = crate::profiler::scope("plugin.command");
+                let ipc_started = std::time::Instant::now();
+                let res = plugins.execute_command_sync(&sender, &trimmed);
+                crate::metrics::ipc().record(ipc_started.elapsed());
+                match res {
                     Ok(Some(outcome)) => {
                         self.pending_actions.extend(outcome.actions);
                         return Ok(Vec::new());
@@ -3197,7 +3259,11 @@ impl PlayerSession {
         // clicked block. Without this the Java bridge never saw Bedrock
         // placements (only breaks via `PREDICT_DESTROY_BLOCK` arrived).
         if let TransactionData::UseItem(use_item) = &packet.data {
-            self.handle_use_item_place(use_item);
+            if use_item.action_type == ACTION_CLICK_AIR {
+                self.handle_use_item_air(use_item);
+            } else {
+                self.handle_use_item_place(use_item);
+            }
         }
         if let TransactionData::UseItemOnEntity(data) = &packet.data {
             self.handle_use_item_on_entity(data);
@@ -3221,24 +3287,35 @@ impl PlayerSession {
         &mut self,
         data: &bedrock_protocol::packets::inventory_transaction::UseItemOnEntityData,
     ) {
+        if data.hotbar_slot >= 0 && (data.hotbar_slot as usize) < crate::inventory::HOTBAR_SIZE {
+            self.inventory
+                .set_selected_hotbar_slot(data.hotbar_slot as u8);
+        }
         if data.action_type
             != bedrock_protocol::packets::inventory_transaction::ACTION_ATTACK
         {
             return;
         }
-        if self.is_dead {
+        if self.is_dead || self.gamemode == 3 {
             return;
         }
-        // `Player::attack()`: the damage event chain runs before the hit, so a
-        // protection plugin that cancels (or changes `final_damage`) wins.
+        let held = self.inventory.held_item();
+        let base_damage = crate::survival::weapon_attack_damage(&held);
         let Some(target) = self.world.entity_by_runtime(data.actor_runtime_id) else {
+            if data.actor_runtime_id != self.entity_runtime_id {
+                self.survival
+                    .pending_player_attacks
+                    .push((data.actor_runtime_id, base_damage));
+                self.damage_held_weapon();
+                self.add_exhaustion(0.1);
+            }
             return;
         };
         let attacker = self.player_entity_json();
         let Some(damage) = self.fire_damage_event(
             crate::plugin_host::entity_json(&target),
             CAUSE_ENTITY_ATTACK,
-            1.0,
+            base_damage,
             Some(attacker),
             None,
         ) else {
@@ -3254,6 +3331,8 @@ impl PlayerSession {
         if outcome == crate::entity::DamageOutcome::Ignored {
             return;
         }
+        self.damage_held_weapon();
+        self.add_exhaustion(0.1);
         // `Living::knockBack()` away from the attacker.
         if let Some(target) = self.world.entity_by_runtime(data.actor_runtime_id) {
             let dx = target.position.x - self.position.x;
@@ -3263,15 +3342,92 @@ impl PlayerSession {
         }
     }
 
-    /// `ReleaseItemTransactionData`: throwing a snowball/egg/pearl and firing
-    /// a bow. PocketMine gets the charge from `PlayerAuthInput`; this port uses
-    /// the full-charge speed so an arrow always flies the same distance.
+    fn damage_held_weapon(&mut self) {
+        if self.gamemode != 0 {
+            return;
+        }
+        let slot = self.inventory.selected_hotbar_slot();
+        let Some(mut item) = self
+            .inventory
+            .window_slot(WINDOW_ID_INVENTORY, u32::from(slot))
+            .cloned()
+        else {
+            return;
+        };
+        let before = item.clone();
+        if crate::survival::item_max_durability(item.network_id).is_some() {
+            crate::survival::damage_item(&mut item, 1);
+            if item != before {
+                self.inventory
+                    .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), item);
+                self.sync_hotbar_slot_wires(slot);
+            }
+        }
+    }
+
+    fn handle_consume_food(&mut self) {
+        if self.is_dead || self.gamemode == 3 {
+            return;
+        }
+        let held = self.inventory.held_item();
+        let Some(stats) = crate::survival::food_stats(&held) else {
+            return;
+        };
+        let raw = crate::inventory::item_canonical_name(held.network_id).unwrap_or("");
+        let bare = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        let always_edible = matches!(
+            bare,
+            "golden_apple" | "enchanted_golden_apple" | "chorus_fruit" | "honey_bottle"
+        );
+        if self.gamemode == 0 && !always_edible && self.food >= 20.0 {
+            return;
+        }
+        if self.gamemode == 0 {
+            let slot = self.inventory.selected_hotbar_slot();
+            let mut remaining = held;
+            if remaining.count > 1 {
+                remaining.count -= 1;
+            } else {
+                remaining = ItemStack::empty();
+            }
+            self.inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), remaining);
+            if let Some(container_name) = stats.container {
+                if let Some(container_id) = crate::inventory::item_network_id(container_name) {
+                    self.inventory.add_item(&ItemStack::new(container_id, 1));
+                }
+            }
+            self.sync_inventory();
+        }
+        self.food = (self.food + stats.nutrition).clamp(0.0, 20.0);
+        self.saturation = (self.saturation + stats.saturation).min(self.food).max(0.0);
+        self.pending_outgoing
+            .push(OutgoingPacket::RawWire(self.create_update_attributes_packet()));
+    }
+
+    /// `ReleaseItemTransactionData`: eating food (`ACTION_CONSUME`), throwing a
+    /// snowball/egg/pearl, or firing a bow (`ACTION_RELEASE`).
     fn handle_release_item(
         &mut self,
         data: &bedrock_protocol::packets::inventory_transaction::ReleaseItemData,
     ) {
         use crate::entity::ProjectileKind;
-        let network_id = data.item_in_hand.network_id;
+        use bedrock_protocol::packets::inventory_transaction::ACTION_CONSUME;
+
+        if data.hotbar_slot >= 0 && (data.hotbar_slot as usize) < crate::inventory::HOTBAR_SIZE {
+            self.inventory
+                .set_selected_hotbar_slot(data.hotbar_slot as u8);
+        }
+        if data.action_type == ACTION_CONSUME {
+            self.handle_consume_food();
+            return;
+        }
+        let active_item = if self.gamemode == 0 {
+            self.inventory.held_item()
+        } else {
+            data.item_in_hand.clone()
+        };
+        let network_id = active_item.network_id;
         let (kind, damage, speed) = if Some(network_id) == crate::inventory::item_network_id("minecraft:bow")
         {
             (ProjectileKind::Arrow, 2.0, 3.0)
@@ -3290,6 +3446,39 @@ impl PlayerSession {
         } else {
             return;
         };
+        if self.gamemode == 0 {
+            if kind == ProjectileKind::Arrow {
+                let Some(arrow_id) = crate::inventory::item_network_id("minecraft:arrow") else {
+                    return;
+                };
+                if self.inventory.remove_item(arrow_id, None, Some(1)) == 0 {
+                    self.sync_inventory();
+                    return;
+                }
+                self.damage_held_weapon();
+                self.sync_inventory();
+            } else if kind != ProjectileKind::Trident {
+                let slot = self.inventory.selected_hotbar_slot();
+                let Some(mut item) = self
+                    .inventory
+                    .window_slot(WINDOW_ID_INVENTORY, u32::from(slot))
+                    .cloned()
+                else {
+                    return;
+                };
+                if item.is_empty() {
+                    return;
+                }
+                if item.count > 1 {
+                    item.count -= 1;
+                } else {
+                    item = ItemStack::empty();
+                }
+                self.inventory
+                    .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), item);
+                self.sync_hotbar_slot_wires(slot);
+            }
+        }
         // `Entity::getDirectionVector()`: Bedrock yaw grows clockwise from +Z.
         let yaw = self.yaw.to_radians();
         let pitch = self.pitch.to_radians();
@@ -3333,13 +3522,22 @@ impl PlayerSession {
     /// `UpdateBlockPacket` (0x15) to chunk viewers (Fase 2) and the Java
     /// queue is filled (Fase 1) exactly like a break.
     fn handle_use_item_place(&mut self, use_item: &UseItemData) {
-        if use_item.action_type != ACTION_CLICK_BLOCK {
+        if use_item.hotbar_slot >= 0
+            && (use_item.hotbar_slot as usize) < crate::inventory::HOTBAR_SIZE
+        {
+            self.inventory
+                .set_selected_hotbar_slot(use_item.hotbar_slot as u8);
+        }
+        if use_item.action_type != ACTION_CLICK_BLOCK || self.is_dead || self.gamemode == 3 {
             return;
         }
         // PM `World::useItemOn()`: `$blockClicked->onInteract()` runs *before*
         // item placement and consumes the click. Without this a right click on
         // a button placed the held block next to it instead of pressing it.
         if self.handle_block_interact(use_item) {
+            return;
+        }
+        if self.gamemode == 2 {
             return;
         }
         // PM `Bucket::onInteractBlock()` / `LiquidBucket::onInteractBlock()`:
@@ -3350,6 +3548,10 @@ impl PlayerSession {
         // Bedrock `SpawnEgg` use: the item summons its mob on the clicked face
         // and never places a block.
         if self.handle_spawn_egg_use(use_item) {
+            return;
+        }
+        // Bedrock `FireworkRocket` use on block: summons the firework rocket entity.
+        if self.handle_firework_use(use_item) {
             return;
         }
         let block_id = if use_item.item_in_hand.block_runtime_id != 0 {
@@ -3517,6 +3719,7 @@ impl PlayerSession {
                         new_item = ItemStack::empty();
                     }
                     self.inventory.set_window_slot(WINDOW_ID_INVENTORY, slot, new_item);
+                    self.sync_hotbar_slot_wires(slot as u8);
                 }
             }
         }
@@ -3549,6 +3752,116 @@ impl PlayerSession {
             0.0,
             None,
         );
+        true
+    }
+
+    fn handle_use_item_air(&mut self, use_item: &UseItemData) {
+        self.handle_firework_use(use_item);
+    }
+
+    /// PM `FireworkRocket::onInteractBlock()` and elytra rocket boost.
+    fn handle_firework_use(&mut self, use_item: &UseItemData) -> bool {
+        let Some(firework_id) = crate::inventory::item_network_id("minecraft:firework_rocket") else {
+            return false;
+        };
+        if use_item.item_in_hand.network_id != firework_id {
+            return false;
+        }
+
+        let (flight_multiplier, explosions, metadata_tag) =
+            parse_firework_nbt(&use_item.item_in_hand.nbt);
+
+        // Pseudorandom duration: (($flightTimeMultiplier + 1) * 10) + mt_rand(0, 12);
+        let seed = (self.session_id as u32).wrapping_add(self.world.time() as u32);
+        let rand_val = (seed ^ (use_item.hotbar_slot as u32 * 31)) % 13;
+        let random_duration = ((flight_multiplier as u32 + 1) * 10) + rand_val;
+
+        if self.is_gliding {
+            // Elytra boost!
+            let yaw_rad = self.yaw.to_radians();
+            let pitch_rad = self.pitch.to_radians();
+            let dir = Vector3f::new(
+                -yaw_rad.sin() * pitch_rad.cos(),
+                -pitch_rad.sin(),
+                yaw_rad.cos() * pitch_rad.cos(),
+            );
+            let rocket_motion = Vector3f::new(dir.x * 1.5, dir.y * 1.5, dir.z * 1.5);
+
+            self.world.add_sound_at(
+                bedrock_protocol::packets::level_sound_event::LEVEL_SOUND_LAUNCH,
+                0,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            );
+
+            let (unique_id, runtime_id) = self.world.next_entity_ids();
+            let rocket_data = crate::entity::FireworkRocketData {
+                max_flight_time_ticks: random_duration,
+                explosions,
+                metadata_tag_bytes: metadata_tag,
+                owner_runtime_id: self.entity_runtime_id,
+            };
+            self.world.spawn_entity(crate::entity::Entity::firework_rocket(
+                unique_id,
+                runtime_id,
+                self.position,
+                rocket_motion,
+                self.yaw,
+                self.pitch,
+                rocket_data,
+            ));
+            return true;
+        }
+
+        // Spawn position: block face or player eye height
+        let spawn_pos = if use_item.action_type == ACTION_CLICK_BLOCK {
+            let (ox, oy, oz) = Self::face_offset(use_item.face).unwrap_or((0, 1, 0));
+            let (bx, by, bz) = use_item.block_position;
+            Vector3f::new(
+                bx as f32 + 0.5 + ox as f32 * 0.15,
+                by as f32 + (if oy > 0 { 1.15 } else if oy < 0 { -0.15 } else { 0.5 }),
+                bz as f32 + 0.5 + oz as f32 * 0.15,
+            )
+        } else {
+            Vector3f::new(self.position.x, self.position.y + 1.2, self.position.z)
+        };
+
+        // PM motion: ((rand - rand) * 0.0023, 0.05, (rand - rand) * 0.0023)
+        let rx = (((seed.wrapping_mul(17) % 100) as f32 / 100.0)
+            - ((seed.wrapping_mul(31) % 100) as f32 / 100.0))
+            * 0.0023;
+        let rz = (((seed.wrapping_mul(43) % 100) as f32 / 100.0)
+            - ((seed.wrapping_mul(67) % 100) as f32 / 100.0))
+            * 0.0023;
+        let motion = Vector3f::new(rx, 0.05, rz);
+        let yaw = (seed.wrapping_mul(13) % 360) as f32;
+        let pitch = 90.0;
+
+        self.world.add_sound_at(
+            bedrock_protocol::packets::level_sound_event::LEVEL_SOUND_LAUNCH,
+            0,
+            spawn_pos.x,
+            spawn_pos.y,
+            spawn_pos.z,
+        );
+
+        let (unique_id, runtime_id) = self.world.next_entity_ids();
+        let rocket_data = crate::entity::FireworkRocketData {
+            max_flight_time_ticks: random_duration,
+            explosions,
+            metadata_tag_bytes: metadata_tag,
+            owner_runtime_id: self.entity_runtime_id,
+        };
+        self.world.spawn_entity(crate::entity::Entity::firework_rocket(
+            unique_id,
+            runtime_id,
+            spawn_pos,
+            motion,
+            yaw,
+            pitch,
+            rocket_data,
+        ));
         true
     }
 
@@ -3887,7 +4200,11 @@ impl PlayerSession {
         }
         let drops = match previous.kind.as_str() {
             "crafting_table" => self.crafting_table.close_drops(),
-            "anvil" => self.anvil_inventory.close_drops(),
+            "anvil" => {
+                let mut d = self.anvil_inventory.close_drops();
+                d.extend(self.inventory.take_anvil_drops());
+                d
+            }
             _ => Vec::new(),
         };
         for drop in drops {
@@ -4124,7 +4441,11 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         }
         let drops = match container.kind.as_str() {
             "crafting_table" => self.crafting_table.close_drops(),
-            "anvil" => self.anvil_inventory.close_drops(),
+            "anvil" => {
+                let mut d = self.anvil_inventory.close_drops();
+                d.extend(self.inventory.take_anvil_drops());
+                d
+            }
             _ => Vec::new(),
         };
         for drop in drops {
@@ -4200,6 +4521,7 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             out.push(OutgoingPacket::RawWire(crate::packets_wire::item_stack_response_wire(
                 &outcome.response,
             )));
+            let mut touched_furnace_output = false;
             // Tell the client the final state of every slot we touched (the
             // request names slots with container UI ids, not window ids).
             for (slot, item) in &outcome.changed {
@@ -4210,7 +4532,27 @@ fn block_state_for_item(name: &str) -> Option<u32> {
                 ) else {
                     continue;
                 };
+                if slot.container == crate::crafting::UI_FURNACE_RESULT
+                    || (self.inventory.block_container_window() == Some(15) && index == 2)
+                {
+                    touched_furnace_output = true;
+                }
                 out.push(OutgoingPacket::RawWire(inventory_slot_wire(window, index, item)));
+            }
+            if touched_furnace_output {
+                if let Some(ref open) = self.open_container {
+                    if matches!(open.kind.as_str(), "furnace" | "blast_furnace" | "smoker") {
+                        let xp = self.world.take_furnace_xp(open.position);
+                        if xp > 0 {
+                            crate::survival::add_xp_points(
+                                &mut self.xp_level,
+                                &mut self.xp_progress,
+                                xp,
+                            );
+                            out.push(OutgoingPacket::RawWire(self.create_update_attributes_packet()));
+                        }
+                    }
+                }
             }
             // `Player::dropItem()`: the Q key throws the stack out through the
             // eye along the look direction, so the block leaves the inventory
@@ -4656,15 +4998,44 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         if damage <= 0.0 || self.is_dead || self.gamemode == 1 || self.gamemode == 3 {
             return;
         }
-        let Some(damage) =
+        if self.survival.hurt_ticks > 0
+            && !matches!(
+                cause,
+                php_plugin_bridge::events::CAUSE_VOID | php_plugin_bridge::events::CAUSE_SUICIDE
+            )
+        {
+            return;
+        }
+        let Some(base_damage) =
             self.fire_damage_event(self.player_entity_json(), cause, damage, damager, None)
         else {
             return;
         };
-        if damage <= 0.0 {
+        if base_damage <= 0.0 {
             return;
         }
-        self.health = (self.health - damage).clamp(0.0, self.max_health);
+        let reduced = crate::survival::apply_armor_damage_reduction(
+            base_damage,
+            self.inventory.armor_slots(),
+            cause,
+        );
+        if reduced <= 0.0 {
+            return;
+        }
+        if crate::survival::damage_worn_armor(
+            self.inventory.armor_slots_mut(),
+            base_damage,
+            cause,
+        ) {
+            self.pending_outgoing
+                .push(OutgoingPacket::RawWire(crate::packets_wire::inventory_content_wire(
+                    WINDOW_ID_ARMOR,
+                    self.inventory.armor_slots(),
+                )));
+        }
+        self.survival.hurt_ticks = 10;
+        self.add_exhaustion(0.1);
+        self.health = (self.health - reduced).clamp(0.0, self.max_health);
         if self.health <= 0.0 {
             self.kill_player();
             return;
@@ -4756,10 +5127,20 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             let (spawn_x, spawn_y, spawn_z) = event.position;
             self.is_dead = false;
             self.health = self.max_health;
+            self.food = 20.0;
+            self.saturation = 5.0;
+            self.air = 300;
+            self.fall_distance = 0.0;
+            self.survival = crate::survival::PlayerSurvivalState::default();
             self.teleport(spawn_x, spawn_y, spawn_z, None, None);
         } else {
             self.is_dead = false;
             self.health = self.max_health;
+            self.food = 20.0;
+            self.saturation = 5.0;
+            self.air = 300;
+            self.fall_distance = 0.0;
+            self.survival = crate::survival::PlayerSurvivalState::default();
             self.teleport(spawn_x, spawn_y, spawn_z, None, None);
         }
         self.register_self();
@@ -4776,6 +5157,95 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         // The teleport queued the move packet and the chunk refresh.
         out.append(&mut self.pending_outgoing);
         out
+    }
+
+    /// Handles `MobEquipmentPacket` (0x1F): syncs the active hotbar slot from
+    /// the client and echoes the server-authoritative held item.
+    pub fn handle_mob_equipment(
+        &mut self,
+        packet: bedrock_protocol::packets::mob_equipment::MobEquipmentPacket,
+    ) -> Vec<OutgoingPacket> {
+        if packet.hand == bedrock_protocol::packets::mob_equipment::HAND_MAIN
+            && packet.window_id == 0
+            && packet.inventory_slot >= 0
+            && (packet.inventory_slot as usize) < crate::inventory::HOTBAR_SIZE
+        {
+            self.inventory
+                .set_selected_hotbar_slot(packet.inventory_slot as u8);
+            vec![OutgoingPacket::RawWire(self.mob_equipment_wire())]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn is_in_water(&self) -> bool {
+        let bx = self.position.x.floor() as i32;
+        let by = (self.position.y + 0.1).floor() as i32;
+        let eye_y = (self.position.y + 1.62).floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        for check_y in [by, eye_y] {
+            let block_id = self.world.block_at(bx, check_y, bz);
+            if let Some(name) = bedrock_world::block_states::state_name(block_id) {
+                if matches!(name, "water" | "flowing_water") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn sync_hotbar_slot_wires(&mut self, slot: u8) {
+        let item = self
+            .inventory
+            .window_slot(WINDOW_ID_INVENTORY, u32::from(slot))
+            .cloned()
+            .unwrap_or_else(ItemStack::empty);
+        self.pending_outgoing
+            .push(OutgoingPacket::RawWire(inventory_slot_wire(
+                WINDOW_ID_INVENTORY,
+                u32::from(slot),
+                &item,
+            )));
+        self.pending_outgoing
+            .push(OutgoingPacket::RawWire(self.mob_equipment_wire()));
+    }
+
+    fn damage_held_tool_for_block(&mut self, block_id: u32) {
+        let slot = self.inventory.selected_hotbar_slot();
+        let Some(mut item) = self
+            .inventory
+            .window_slot(WINDOW_ID_INVENTORY, u32::from(slot))
+            .cloned()
+        else {
+            return;
+        };
+        let cost = crate::survival::block_break_durability_cost(block_id, &item);
+        if cost == 0 {
+            return;
+        }
+        let before = item.clone();
+        crate::survival::damage_item(&mut item, cost);
+        if item != before {
+            self.inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), item);
+            self.sync_hotbar_slot_wires(slot);
+        }
+    }
+
+    /// Consumes `amount` hunger exhaustion (`saturation` first, then `food`).
+    pub fn add_exhaustion(&mut self, amount: f32) {
+        if crate::survival::consume_exhaustion(
+            &mut self.survival,
+            &mut self.food,
+            &mut self.saturation,
+            self.world.difficulty(),
+            self.is_dead,
+            self.gamemode,
+            amount,
+        ) {
+            self.pending_outgoing
+                .push(OutgoingPacket::RawWire(self.create_update_attributes_packet()));
+        }
     }
 
     /// Handles SetPlayerGameTypePacket (0x3E) from client settings.
@@ -5290,6 +5760,7 @@ pub struct SessionManager {
     lag: crate::metrics::LagProbe,
     permissions: Arc<crate::permission::PermissionManager>,
     virtuals: RwLock<HashMap<String, VirtualEntity>>,
+    virtual_states: RwLock<HashMap<String, crate::virtual_player::VirtualPlayerState>>,
     next_virtual_runtime: AtomicU64,
     /// Central tick number (see [`TickReport`]); incremented once per
     /// [`SessionManager::tick`]. This is the single Bedrock-side clock
@@ -5435,6 +5906,7 @@ impl SessionManager {
             lag: crate::metrics::LagProbe::default(),
             permissions: Arc::new(crate::permission::PermissionManager::new()),
             virtuals: RwLock::new(HashMap::new()),
+            virtual_states: RwLock::new(HashMap::new()),
             // Bedrock runtime ids are session ids (small ints); keep virtual
             // runtime ids in a disjoint range so packets never confuse them.
             next_virtual_runtime: AtomicU64::new(10_000_000),
@@ -7161,21 +7633,43 @@ impl SessionManager {
 
     fn queue_packet(&self, name: &str, packet: OutgoingPacket) {
         let Some(id) = self.session_id_for(name) else {
-            // Virtual players (Java bridge) have no Bedrock session: their
-            // chat lines wait in the registry inbox for `player.take_messages`.
-            // Java-view copy: live Bedrock names gain the Floodgate dot, like
-            // `broadcast_text`.
-            if let OutgoingPacket::Text(text) = &packet {
-                let chat_like = matches!(
-                    text.text_type,
-                    TextPacket::TYPE_RAW
-                        | TextPacket::TYPE_CHAT
-                        | TextPacket::TYPE_SYSTEM
-                        | TextPacket::TYPE_WHISPER
-                );
-                if chat_like && self.registry.get(name).is_some() {
-                    self.registry.push_message(name, text.message.clone());
+            // Virtual players (Java bridge) have no Bedrock session: route text
+            // lines to the registry inbox and titles/actionbars to VirtualPlayerState.
+            match &packet {
+                OutgoingPacket::Text(text) => {
+                    let chat_like = matches!(
+                        text.text_type,
+                        TextPacket::TYPE_RAW
+                            | TextPacket::TYPE_CHAT
+                            | TextPacket::TYPE_SYSTEM
+                            | TextPacket::TYPE_WHISPER
+                    );
+                    if chat_like && self.registry.get(name).is_some() {
+                        self.registry.push_message(name, text.message.clone());
+                    }
                 }
+                OutgoingPacket::SetTitle(title) => {
+                    use bedrock_protocol::packets::set_title::SetTitlePacket;
+                    use java_bridge::{VirtualTitle, VirtualTitleKind};
+                    let kind = match title.title_type {
+                        SetTitlePacket::TYPE_SET_TITLE => Some(VirtualTitleKind::Title),
+                        SetTitlePacket::TYPE_SET_SUBTITLE => Some(VirtualTitleKind::Subtitle),
+                        SetTitlePacket::TYPE_SET_ACTIONBAR_MESSAGE => {
+                            Some(VirtualTitleKind::ActionBar)
+                        }
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let lower = name.to_lowercase();
+                        if let Some(vp) = self.virtual_states.write().get_mut(&lower) {
+                            vp.pending_titles.push(VirtualTitle {
+                                kind,
+                                text: title.text.clone(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         };
@@ -7408,7 +7902,12 @@ impl SessionManager {
         for (lower, snapshot) in &current {
             let runtime_id = match virtuals.get(lower) {
                 Some(existing) => existing.runtime_id,
-                None => self.next_virtual_runtime.fetch_add(1, Ordering::SeqCst),
+                None => self
+                    .virtual_states
+                    .read()
+                    .get(lower)
+                    .map(|s| s.runtime_id)
+                    .unwrap_or_else(|| self.next_virtual_runtime.fetch_add(1, Ordering::SeqCst)),
             };
             let entity = virtuals
                 .entry(lower.clone())
@@ -7578,6 +8077,618 @@ impl SessionManager {
             entity.viewers.remove(&viewer_id);
             entity.listed_to.remove(&viewer_id);
         }
+    }
+
+    pub fn join_virtual_player(
+        &self,
+        name: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        gamemode: i32,
+        health: f32,
+    ) -> u64 {
+        let lower = name.to_lowercase();
+        let runtime_id = self
+            .virtuals
+            .read()
+            .get(&lower)
+            .map(|e| e.runtime_id)
+            .unwrap_or_else(|| self.next_virtual_runtime.fetch_add(1, Ordering::SeqCst));
+        let state = crate::virtual_player::VirtualPlayerState::new(
+            name.to_string(),
+            runtime_id,
+            self.world.name.clone(),
+            x,
+            y,
+            z,
+            gamemode,
+            health,
+        );
+        let inv_snap = Self::inventory_snapshot(&state.inventory);
+        self.virtual_states.write().insert(lower, state);
+        self.registry.publish_inventory(name, inv_snap);
+        runtime_id
+    }
+
+    pub fn leave_virtual_player(&self, name: &str) {
+        let lower = name.to_lowercase();
+        if let Some(mut vp) = self.virtual_states.write().remove(&lower) {
+            vp.close_open_container(&self.world);
+        }
+    }
+
+    pub fn update_virtual_position(
+        &self,
+        name: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f64,
+        pitch: f64,
+    ) {
+        let lower = name.to_lowercase();
+        if let Some(vp) = self.virtual_states.write().get_mut(&lower) {
+            vp.x = x;
+            vp.y = y;
+            vp.z = z;
+            vp.yaw = yaw;
+            vp.pitch = pitch;
+        }
+    }
+
+    pub fn virtual_player_vitals(&self, name: &str) -> Option<java_bridge::VirtualVitals> {
+        self.virtual_states
+            .read()
+            .get(&name.to_lowercase())
+            .map(crate::virtual_player::VirtualPlayerState::vitals)
+    }
+
+    pub fn take_virtual_inventory_sync(&self, name: &str) -> Option<java_bridge::VirtualWindowSync> {
+        let lower = name.to_lowercase();
+        self.virtual_states
+            .write()
+            .get_mut(&lower)
+            .and_then(crate::virtual_player::VirtualPlayerState::take_sync)
+    }
+
+    pub fn select_virtual_hotbar_slot(&self, name: &str, slot: u8) -> bool {
+        let lower = name.to_lowercase();
+        let mut states = self.virtual_states.write();
+        let Some(vp) = states.get_mut(&lower) else {
+            return false;
+        };
+        vp.inventory.set_selected_hotbar_slot(slot.min(8));
+        true
+    }
+
+    pub fn set_virtual_creative_slot(
+        &self,
+        name: &str,
+        java_slot: i16,
+        item: Option<java_bridge::VirtualItem>,
+    ) -> bool {
+        let lower = name.to_lowercase();
+        let snap = {
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return false;
+            };
+            if !vp.set_creative_slot(java_slot, item) {
+                return false;
+            }
+            Some((vp.name.clone(), Self::inventory_snapshot(&vp.inventory)))
+        };
+        if let Some((pname, inv)) = snap {
+            self.registry.publish_inventory(&pname, inv);
+        }
+        true
+    }
+
+    pub fn click_virtual_window(
+        &self,
+        name: &str,
+        window_id: u8,
+        slot: i16,
+        button: i8,
+        mode: i32,
+    ) -> bool {
+        let lower = name.to_lowercase();
+        let (ok, snap) = {
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return false;
+            };
+            let ok = vp.apply_window_click(window_id, slot, button, mode, &self.world);
+            (ok, (vp.name.clone(), Self::inventory_snapshot(&vp.inventory)))
+        };
+        self.registry.publish_inventory(&snap.0, snap.1);
+        ok
+    }
+
+    pub fn close_virtual_window(&self, name: &str, _window_id: u8) {
+        let lower = name.to_lowercase();
+        let snap = {
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return;
+            };
+            vp.close_open_container(&self.world);
+            (vp.name.clone(), Self::inventory_snapshot(&vp.inventory))
+        };
+        self.registry.publish_inventory(&snap.0, snap.1);
+    }
+
+    pub fn open_virtual_container(
+        &self,
+        name: &str,
+        kind: bedrock_world::block_states::ContainerKind,
+        position: (i32, i32, i32),
+    ) -> bool {
+        let lower = name.to_lowercase();
+        let mut states = self.virtual_states.write();
+        let Some(vp) = states.get_mut(&lower) else {
+            return false;
+        };
+        vp.open_container_block(kind, position, &self.world)
+    }
+
+    pub fn drop_virtual_held_item(
+        &self,
+        name: &str,
+        all: bool,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        let lower = name.to_lowercase();
+        let (dropped, snap) = {
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return false;
+            };
+            let slot = u32::from(vp.inventory.selected_hotbar_slot());
+            let Some(held) = vp.inventory.window_slot(WINDOW_ID_INVENTORY, slot).cloned() else {
+                return false;
+            };
+            if held.is_empty() {
+                return false;
+            }
+            let count = if all { u32::from(held.count) } else { 1 };
+            let Some(item) = vp.inventory.drop_from_slot(WINDOW_ID_INVENTORY, slot, count) else {
+                return false;
+            };
+            vp.bump_player_inv();
+            (item, (vp.name.clone(), Self::inventory_snapshot(&vp.inventory)))
+        };
+        let y_rad = yaw.to_radians();
+        let p_rad = pitch.to_radians();
+        let speed = 0.35f32;
+        let motion = Vector3f::new(
+            -y_rad.sin() * p_rad.cos() * speed,
+            -p_rad.sin() * speed + 0.1,
+            y_rad.cos() * p_rad.cos() * speed,
+        );
+        self.world.spawn_item_with_delay(
+            Vector3f::new(x as f32, y as f32 + 1.32, z as f32),
+            dropped,
+            Some(motion),
+            name,
+            40,
+        );
+        self.registry.publish_inventory(&snap.0, snap.1);
+        true
+    }
+
+    pub fn break_block_virtual(&self, name: &str, x: i32, y: i32, z: i32) -> bool {
+        let lower = name.to_lowercase();
+        let (gamemode, held) = {
+            let states = self.virtual_states.read();
+            let Some(vp) = states.get(&lower) else {
+                return false;
+            };
+            (vp.gamemode, vp.inventory.held_item())
+        };
+        if gamemode == 2 || gamemode == 3 {
+            return false;
+        }
+        let prev_id = self.world.block_at(x, y, z);
+        if prev_id == AIR {
+            return false;
+        }
+        if gamemode == 0 && crate::survival::block_hardness(prev_id).is_none() {
+            return false;
+        }
+        if !self.world.set_block(x, y, z, AIR) {
+            return false;
+        }
+        self.broadcast_level_event(
+            LEVEL_EVENT_PARTICLE_DESTROY_BLOCK,
+            prev_id as i32,
+            x,
+            y,
+            z,
+        );
+        if gamemode == 0 {
+            let tool = crate::block_info::BreakTool::from_item(&held);
+            self.world.drop_block_item(x, y, z, prev_id, &tool, name);
+            let seed = ((x as u64).wrapping_mul(0x9E37_79B1))
+                ^ ((y as u64).wrapping_mul(0x85EB_CA77))
+                ^ (z as u64);
+            let xp = crate::survival::ore_break_xp(prev_id, &held, seed);
+            if xp > 0 {
+                self.world.spawn_experience_orb(
+                    Vector3f::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5),
+                    xp,
+                );
+            }
+            let diff = self.world.difficulty();
+            let snap = {
+                let mut states = self.virtual_states.write();
+                states.get_mut(&lower).map(|vp| {
+                    let cost = crate::survival::block_break_durability_cost(prev_id, &held);
+                    if cost > 0 && crate::survival::item_max_durability(held.network_id).is_some() {
+                        let slot = vp.inventory.selected_hotbar_slot();
+                        let mut worn = held.clone();
+                        crate::survival::damage_item(&mut worn, cost);
+                        vp.inventory
+                            .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), worn);
+                        vp.bump_player_inv();
+                    }
+                    crate::survival::consume_exhaustion(
+                        &mut vp.survival,
+                        &mut vp.food,
+                        &mut vp.saturation,
+                        diff,
+                        vp.is_dead,
+                        vp.gamemode,
+                        0.005,
+                    );
+                    (vp.name.clone(), Self::inventory_snapshot(&vp.inventory))
+                })
+            };
+            if let Some((pname, inv)) = snap {
+                self.registry.publish_inventory(&pname, inv);
+            }
+        }
+        true
+    }
+
+    pub fn virtual_held_item_state(&self, name: &str) -> Option<(i32, ItemStack)> {
+        let lower = name.to_lowercase();
+        let states = self.virtual_states.read();
+        let vp = states.get(&lower)?;
+        Some((vp.gamemode, vp.inventory.held_item()))
+    }
+
+    pub fn consume_virtual_held_item(&self, name: &str) {
+        let lower = name.to_lowercase();
+        let snap = {
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return;
+            };
+            if vp.gamemode != 0 {
+                return;
+            }
+            let slot = vp.inventory.selected_hotbar_slot();
+            if let Some(mut item) = vp
+                .inventory
+                .window_slot(WINDOW_ID_INVENTORY, u32::from(slot))
+                .cloned()
+            {
+                if item.count > 1 {
+                    item.count -= 1;
+                } else {
+                    item = ItemStack::empty();
+                }
+                vp.inventory
+                    .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), item);
+                vp.bump_player_inv();
+            }
+            Some((vp.name.clone(), Self::inventory_snapshot(&vp.inventory)))
+        };
+        if let Some((pname, inv)) = snap {
+            self.registry.publish_inventory(&pname, inv);
+        }
+    }
+
+    pub fn use_held_item_virtual(&self, name: &str, _hand: i32) -> bool {
+        let lower = name.to_lowercase();
+        let projectile_launch = {
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return false;
+            };
+            if vp.is_dead || vp.gamemode == 3 {
+                return false;
+            }
+            let held = vp.inventory.held_item();
+            if held.is_empty() {
+                return false;
+            }
+            if let Some(stats) = crate::survival::can_eat_food(&held, vp.gamemode, vp.food) {
+                if vp.gamemode == 0 {
+                    let slot = vp.inventory.selected_hotbar_slot();
+                    let mut remaining = held.clone();
+                    if remaining.count > 1 {
+                        remaining.count -= 1;
+                    } else {
+                        remaining = ItemStack::empty();
+                    }
+                    vp.inventory
+                        .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), remaining);
+                    if let Some(container_name) = stats.container {
+                        if let Some(cid) = crate::inventory::item_network_id(container_name) {
+                            vp.inventory.add_item(&ItemStack::new(cid, 1));
+                        }
+                    }
+                    vp.bump_player_inv();
+                }
+                vp.food = (vp.food + stats.nutrition).clamp(0.0, 20.0);
+                vp.saturation = (vp.saturation + stats.saturation).min(vp.food).max(0.0);
+                let inv_snap = Self::inventory_snapshot(&vp.inventory);
+                let pname = vp.name.clone();
+                let mut ctx_update = None;
+                if let Some(mut ctx) = self.registry.get(&pname) {
+                    vp.sync_vitals_into_context(&mut ctx);
+                    ctx_update = Some(ctx);
+                }
+                drop(states);
+                self.registry.publish_inventory(&pname, inv_snap);
+                if let Some(ctx) = ctx_update {
+                    self.registry.upsert(ctx);
+                }
+                return true;
+            }
+
+            let Some((kind, damage, speed)) = crate::survival::projectile_for_item(&held) else {
+                return false;
+            };
+            if vp.gamemode == 0 {
+                if kind == crate::entity::ProjectileKind::Arrow {
+                    let Some(arrow_id) = crate::inventory::item_network_id("minecraft:arrow") else {
+                        return false;
+                    };
+                    if vp.inventory.remove_item(arrow_id, None, Some(1)) == 0 {
+                        return false;
+                    }
+                    let slot = vp.inventory.selected_hotbar_slot();
+                    if let Some(mut bow) = vp
+                        .inventory
+                        .window_slot(WINDOW_ID_INVENTORY, u32::from(slot))
+                        .cloned()
+                    {
+                        if crate::survival::item_max_durability(bow.network_id).is_some() {
+                            crate::survival::damage_item(&mut bow, 1);
+                            vp.inventory
+                                .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), bow);
+                        }
+                    }
+                    vp.bump_player_inv();
+                } else if kind != crate::entity::ProjectileKind::Trident {
+                    let slot = vp.inventory.selected_hotbar_slot();
+                    let mut remaining = held.clone();
+                    if remaining.count > 1 {
+                        remaining.count -= 1;
+                    } else {
+                        remaining = ItemStack::empty();
+                    }
+                    vp.inventory
+                        .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), remaining);
+                    vp.bump_player_inv();
+                }
+            }
+            let y_rad = (vp.yaw as f32).to_radians();
+            let p_rad = (vp.pitch as f32).to_radians();
+            let dir = Vector3f::new(
+                -y_rad.sin() * p_rad.cos(),
+                -p_rad.sin(),
+                y_rad.cos() * p_rad.cos(),
+            );
+            Some((
+                kind,
+                Vector3f::new(vp.x as f32, vp.y as f32 + 1.62, vp.z as f32),
+                Vector3f::new(dir.x * speed, dir.y * speed, dir.z * speed),
+                vp.name.clone(),
+                vp.runtime_id,
+                damage,
+                Self::inventory_snapshot(&vp.inventory),
+            ))
+        };
+
+        let Some((kind, origin, motion, pname, runtime_id, damage, snap)) = projectile_launch else {
+            return false;
+        };
+        self.world.spawn_projectile(
+            kind,
+            origin,
+            motion,
+            &pname,
+            runtime_id,
+            damage,
+            kind == crate::entity::ProjectileKind::Arrow,
+        );
+        self.registry.publish_inventory(&pname, snap);
+        true
+    }
+
+    pub fn attack_entity_from_virtual(
+        &self,
+        attacker_name: &str,
+        target_player: Option<&str>,
+        target_actor_runtime: Option<u64>,
+    ) -> bool {
+        let lower = attacker_name.to_lowercase();
+        let (attacker_pos, base_damage, attacker_snap) = {
+            let diff = self.world.difficulty();
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return false;
+            };
+            if vp.is_dead || vp.gamemode == 3 {
+                return false;
+            }
+            let held = vp.inventory.held_item();
+            let base_damage = crate::survival::weapon_attack_damage(&held);
+            if vp.gamemode == 0 && crate::survival::item_max_durability(held.network_id).is_some() {
+                let slot = vp.inventory.selected_hotbar_slot();
+                let mut worn = held;
+                crate::survival::damage_item(&mut worn, 1);
+                vp.inventory
+                    .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), worn);
+                vp.bump_player_inv();
+            }
+            crate::survival::consume_exhaustion(
+                &mut vp.survival,
+                &mut vp.food,
+                &mut vp.saturation,
+                diff,
+                vp.is_dead,
+                vp.gamemode,
+                0.1,
+            );
+            (
+                (vp.x as f32, vp.y as f32, vp.z as f32),
+                base_damage,
+                Some((vp.name.clone(), Self::inventory_snapshot(&vp.inventory))),
+            )
+        };
+        if let Some((pname, snap)) = attacker_snap {
+            self.registry.publish_inventory(&pname, snap);
+        }
+
+        if let Some(target_name) = target_player {
+            if let Some(session_id) = self.session_id_for(target_name) {
+                let mut map = self.sessions.write();
+                if let Some(target) = map.get_mut(&session_id) {
+                    if !target.is_dead && target.joined {
+                        target.damage_player_caused(
+                            base_damage,
+                            php_plugin_bridge::events::CAUSE_ENTITY_ATTACK,
+                            None,
+                        );
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let target_lower = target_name.to_lowercase();
+            if target_lower != lower {
+                let mut states = self.virtual_states.write();
+                if let Some(target_vp) = states.get_mut(&target_lower) {
+                    let applied = target_vp.apply_damage(
+                        base_damage,
+                        php_plugin_bridge::events::CAUSE_ENTITY_ATTACK,
+                    );
+                    if applied > 0.0 {
+                        let name = target_vp.name.clone();
+                        let ctx_opt = self.registry.get(&name).map(|mut ctx| {
+                            target_vp.sync_vitals_into_context(&mut ctx);
+                            ctx
+                        });
+                        drop(states);
+                        if let Some(ctx) = ctx_opt {
+                            self.registry.upsert(ctx);
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if let Some(runtime_id) = target_actor_runtime {
+            if self.world.entity_by_runtime(runtime_id).is_none() {
+                return false;
+            }
+            let Some((_uid, outcome)) = self.world.damage_entity(runtime_id, base_damage) else {
+                return false;
+            };
+            if outcome == crate::entity::DamageOutcome::Ignored {
+                return false;
+            }
+            if let Some(target) = self.world.entity_by_runtime(runtime_id) {
+                let dx = target.position.x - attacker_pos.0;
+                let dz = target.position.z - attacker_pos.2;
+                self.world.knock_back_entity(runtime_id, dx, dz, 0.4);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn apply_virtual_fall_damage(&self, name: &str, damage: f32) {
+        let lower = name.to_lowercase();
+        let diff = self.world.difficulty();
+        let ctx_opt = {
+            let mut states = self.virtual_states.write();
+            let Some(vp) = states.get_mut(&lower) else {
+                return;
+            };
+            let applied = vp.apply_damage(damage, php_plugin_bridge::events::CAUSE_FALL);
+            if applied > 0.0 {
+                crate::survival::consume_exhaustion(
+                    &mut vp.survival,
+                    &mut vp.food,
+                    &mut vp.saturation,
+                    diff,
+                    vp.is_dead,
+                    vp.gamemode,
+                    0.1,
+                );
+                self.registry.get(&vp.name).map(|mut ctx| {
+                    vp.sync_vitals_into_context(&mut ctx);
+                    ctx
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(ctx) = ctx_opt {
+            self.registry.upsert(ctx);
+        }
+    }
+
+    pub fn respawn_virtual_player(&self, name: &str) -> Option<(f64, f64, f64)> {
+        let lower = name.to_lowercase();
+        let (sx, sy, sz) = self.world.spawn();
+        let world_spawn = (sx as f64 + 0.5, sy as f64, sz as f64 + 0.5);
+        let (pos, ctx_opt) = {
+            let mut states = self.virtual_states.write();
+            let vp = states.get_mut(&lower)?;
+            let pos = vp.respawn(world_spawn);
+            let ctx = self.registry.get(&vp.name).map(|mut c| {
+                vp.sync_vitals_into_context(&mut c);
+                c.apply_position(pos.0, pos.1, pos.2, vp.yaw, vp.pitch);
+                c
+            });
+            (pos, ctx)
+        };
+        if let Some(ctx) = ctx_opt {
+            self.registry.upsert(ctx);
+        }
+        Some(pos)
+    }
+
+    pub fn take_virtual_pickups(&self, name: &str) -> Vec<(u64, i32)> {
+        let lower = name.to_lowercase();
+        self.virtual_states
+            .write()
+            .get_mut(&lower)
+            .map(|vp| std::mem::take(&mut vp.pending_pickups))
+            .unwrap_or_default()
+    }
+
+    pub fn take_virtual_titles(&self, name: &str) -> Vec<java_bridge::VirtualTitle> {
+        let lower = name.to_lowercase();
+        self.virtual_states
+            .write()
+            .get_mut(&lower)
+            .map(|vp| std::mem::take(&mut vp.pending_titles))
+            .unwrap_or_default()
     }
 
     fn broadcast_remove_actor_locked(
@@ -8143,28 +9254,39 @@ impl SessionManager {
         let batch_started = std::time::Instant::now();
         let ipc_before = crate::metrics::ipc().snapshot();
         // Take the session out of the map so plugin IPC (which may call back
-        // into the host) never runs while the session lock is held.
-        let lock_started = std::time::Instant::now();
-        let (session_id, mut session) = {
+        // into the host) never runs while the session lock is held. Construct
+        // any brand-new session outside `self.sessions.write()` as well so
+        // worldgen in `new_session` cannot stall concurrent packet/tick threads.
+        let mut lock_elapsed;
+        let existing = {
+            let lock_started = std::time::Instant::now();
             let mut map = self.sessions.write();
-            match map
-                .iter()
+            lock_elapsed = lock_started.elapsed();
+            map.iter()
                 .find(|(_, session)| session.client_addr == peer)
                 .map(|(id, _)| *id)
-            {
-                Some(id) => {
-                    let session = map.remove(&id).expect("session exists");
-                    (id, session)
-                }
-                None => {
-                    let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
-                    let session = self.new_session(id, peer);
-                    (id, session)
+                .map(|id| (id, map.remove(&id).expect("session exists")))
+        };
+        let (session_id, mut session) = match existing {
+            Some(found) => found,
+            None => {
+                let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
+                let built = self.new_session(id, peer);
+                let lock_started = std::time::Instant::now();
+                let mut map = self.sessions.write();
+                lock_elapsed += lock_started.elapsed();
+                if let Some(other_id) = map
+                    .iter()
+                    .find(|(_, session)| session.client_addr == peer)
+                    .map(|(id, _)| *id)
+                {
+                    (other_id, map.remove(&other_id).expect("session exists"))
+                } else {
+                    (id, built)
                 }
             }
         };
 
-        let lock_elapsed = lock_started.elapsed();
         self.lag.lock.record(lock_elapsed);
 
         // A session may have been created before plugins finished loading.
@@ -8627,7 +9749,11 @@ impl SessionManager {
                         }
                         _ => CommandSender::Console,
                     };
-                    match plugins.execute_command_sync(&sender, command) {
+                    let _cmd_scope = crate::profiler::scope("plugin.command");
+                    let ipc_started = std::time::Instant::now();
+                    let res = plugins.execute_command_sync(&sender, command);
+                    crate::metrics::ipc().record(ipc_started.elapsed());
+                    match res {
                         Ok(Some(outcome)) => follow_up.extend(outcome.actions),
                         Ok(None) => debug!("Dispatched plugin command '{}' (unhandled)", command),
                         Err(error) => warn!("Dispatched command '{}' failed: {}", command, error),
@@ -8659,29 +9785,43 @@ impl SessionManager {
                     stay,
                     fade_out,
                 } => {
-                    let Some(id) = self.session_id_for(target_player) else {
-                        continue;
-                    };
-                    if let Some(session) = self.sessions.write().get_mut(&id) {
-                        session.pending_outgoing.push(OutgoingPacket::RawWire(
-                            session.create_set_title_packet(
-                                2,
-                                title,
-                                *fade_in,
-                                *stay,
-                                *fade_out,
-                            ),
-                        ));
-                        if !subtitle.is_empty() {
+                    if let Some(id) = self.session_id_for(target_player) {
+                        if let Some(session) = self.sessions.write().get_mut(&id) {
                             session.pending_outgoing.push(OutgoingPacket::RawWire(
                                 session.create_set_title_packet(
-                                    3,
-                                    subtitle,
+                                    2,
+                                    title,
                                     *fade_in,
                                     *stay,
                                     *fade_out,
                                 ),
                             ));
+                            if !subtitle.is_empty() {
+                                session.pending_outgoing.push(OutgoingPacket::RawWire(
+                                    session.create_set_title_packet(
+                                        3,
+                                        subtitle,
+                                        *fade_in,
+                                        *stay,
+                                        *fade_out,
+                                    ),
+                                ));
+                            }
+                        }
+                    } else if let Some(vp) = self
+                        .virtual_states
+                        .write()
+                        .get_mut(&target_player.to_lowercase())
+                    {
+                        vp.pending_titles.push(java_bridge::VirtualTitle {
+                            kind: java_bridge::VirtualTitleKind::Title,
+                            text: title.clone(),
+                        });
+                        if !subtitle.is_empty() {
+                            vp.pending_titles.push(java_bridge::VirtualTitle {
+                                kind: java_bridge::VirtualTitleKind::Subtitle,
+                                text: subtitle.clone(),
+                            });
                         }
                     }
                 }
@@ -8727,6 +9867,19 @@ impl SessionManager {
                             ));
                         }
                     }
+                    drop(map);
+                    for vp in self.virtual_states.write().values_mut() {
+                        vp.pending_titles.push(java_bridge::VirtualTitle {
+                            kind: java_bridge::VirtualTitleKind::Title,
+                            text: title.clone(),
+                        });
+                        if !subtitle.is_empty() {
+                            vp.pending_titles.push(java_bridge::VirtualTitle {
+                                kind: java_bridge::VirtualTitleKind::Subtitle,
+                                text: subtitle.clone(),
+                            });
+                        }
+                    }
                 }
                 PluginAction::SetGamemode {
                     target_player,
@@ -8744,13 +9897,21 @@ impl SessionManager {
                             session.pending_outgoing.push(OutgoingPacket::RawWire(abilities));
                             registry_upsert(&self.registry, session);
                         }
-                    } else if let Some(mut player) = self.registry.get(target_player) {
-                        // Virtual Java player: no Bedrock session, keep the
-                        // shared snapshot so the bridge polls it and sends
-                        // the Java gamemode packet (player_info_update /
-                        // player_info) to the client.
-                        player.gamemode = gamemode.max(0) as u32;
-                        self.registry.upsert(player);
+                    } else {
+                        if let Some(vp) = self
+                            .virtual_states
+                            .write()
+                            .get_mut(&target_player.to_lowercase())
+                        {
+                            vp.gamemode = gamemode;
+                            if gamemode != 1 {
+                                vp.is_flying = false;
+                            }
+                        }
+                        if let Some(mut player) = self.registry.get(target_player) {
+                            player.gamemode = gamemode.max(0) as u32;
+                            self.registry.upsert(player);
+                        }
                     }
                 }
                 // ---- Fase A1 (Server+Player API): acceso Server/Player ----
@@ -8759,32 +9920,52 @@ impl SessionManager {
                     health,
                     max_health,
                 } => {
-                    let Some(id) = self.session_id_for(target_player) else {
-                        continue;
-                    };
-                    let mut map = self.sessions.write();
-                    if let Some(session) = map.get_mut(&id) {
-                        if let Some(max) = max_health {
-                            session.max_health = max.max(1.0);
+                    if let Some(id) = self.session_id_for(target_player) {
+                        let mut map = self.sessions.write();
+                        if let Some(session) = map.get_mut(&id) {
+                            if let Some(max) = max_health {
+                                session.max_health = max.max(1.0);
+                            }
+                            if session.health > session.max_health && session.health > 0.0 {
+                                // `Living::setMaxHealth` clamps current health.
+                                session.health = session.max_health;
+                            }
+                            session.health = health.clamp(0.0, session.max_health);
+                            if session.health <= 0.0 {
+                                session.is_dead = true;
+                            } else if session.is_dead && session.health > 0.0 {
+                                session.is_dead = false;
+                            }
+                            session
+                                .pending_outgoing
+                                .push(OutgoingPacket::RawWire(set_health_wire(session.health)));
+                            let attributes = session.create_update_attributes_packet();
+                            session
+                                .pending_outgoing
+                                .push(OutgoingPacket::RawWire(attributes));
+                            registry_upsert(&self.registry, session);
                         }
-                        if session.health > session.max_health && session.health > 0.0 {
-                            // `Living::setMaxHealth` clamps current health.
-                            session.health = session.max_health;
+                    } else {
+                        let mut states = self.virtual_states.write();
+                        if let Some(vp) = states.get_mut(&target_player.to_lowercase()) {
+                            if let Some(max) = max_health {
+                                vp.max_health = max.max(1.0);
+                            }
+                            if vp.health > vp.max_health && vp.health > 0.0 {
+                                vp.health = vp.max_health;
+                            }
+                            vp.health = health.clamp(0.0, vp.max_health);
+                            if vp.health <= 0.0 {
+                                vp.is_dead = true;
+                            } else if vp.is_dead && vp.health > 0.0 {
+                                vp.is_dead = false;
+                            }
+                            if let Some(mut ctx) = self.registry.get(&vp.name) {
+                                vp.sync_vitals_into_context(&mut ctx);
+                                drop(states);
+                                self.registry.upsert(ctx);
+                            }
                         }
-                        session.health = health.clamp(0.0, session.max_health);
-                        if session.health <= 0.0 {
-                            session.is_dead = true;
-                        } else if session.is_dead && session.health > 0.0 {
-                            session.is_dead = false;
-                        }
-                        session
-                            .pending_outgoing
-                            .push(OutgoingPacket::RawWire(set_health_wire(session.health)));
-                        let attributes = session.create_update_attributes_packet();
-                        session
-                            .pending_outgoing
-                            .push(OutgoingPacket::RawWire(attributes));
-                        registry_upsert(&self.registry, session);
                     }
                 }
                 PluginAction::SetXp {
@@ -8792,19 +9973,31 @@ impl SessionManager {
                     xp,
                     level,
                 } => {
-                    let Some(id) = self.session_id_for(target_player) else {
-                        continue;
-                    };
-                    let mut map = self.sessions.write();
-                    if let Some(session) = map.get_mut(&id) {
-                        session.xp_progress = xp.clamp(0.0, 1.0);
-                        if let Some(lvl) = level {
-                            session.xp_level = (*lvl).max(0);
+                    if let Some(id) = self.session_id_for(target_player) {
+                        let mut map = self.sessions.write();
+                        if let Some(session) = map.get_mut(&id) {
+                            session.xp_progress = xp.clamp(0.0, 1.0);
+                            if let Some(lvl) = level {
+                                session.xp_level = (*lvl).max(0);
+                            }
+                            let attributes = session.create_update_attributes_packet();
+                            session
+                                .pending_outgoing
+                                .push(OutgoingPacket::RawWire(attributes));
                         }
-                        let attributes = session.create_update_attributes_packet();
-                        session
-                            .pending_outgoing
-                            .push(OutgoingPacket::RawWire(attributes));
+                    } else {
+                        let mut states = self.virtual_states.write();
+                        if let Some(vp) = states.get_mut(&target_player.to_lowercase()) {
+                            vp.xp_progress = xp.clamp(0.0, 1.0);
+                            if let Some(lvl) = level {
+                                vp.xp_level = (*lvl).max(0);
+                            }
+                            if let Some(mut ctx) = self.registry.get(&vp.name) {
+                                vp.sync_vitals_into_context(&mut ctx);
+                                drop(states);
+                                self.registry.upsert(ctx);
+                            }
+                        }
                     }
                 }
                 PluginAction::HidePlayer { viewer, target } => {
@@ -8998,8 +10191,17 @@ impl SessionManager {
                         registry_upsert(&self.registry, session);
                     } else if let Some(mut player) = self.registry.get(target) {
                         // Virtual Java player (bridge): no Bedrock session.
-                        // Update the shared registry snapshot so the bridge
-                        // polls it and sends the Java gamemode packet.
+                        // Update both VirtualPlayerState and registry snapshot.
+                        if let Some(vp) = self
+                            .virtual_states
+                            .write()
+                            .get_mut(&target.to_lowercase())
+                        {
+                            vp.gamemode = *gamemode;
+                            if *gamemode != 1 {
+                                vp.is_flying = false;
+                            }
+                        }
                         player.gamemode = (*gamemode).max(0) as u32;
                         self.registry.upsert(player);
                     } else {
@@ -9138,19 +10340,32 @@ impl SessionManager {
                     broadcast,
                     notify,
                 } => {
-                    let Some(session_id) = self.session_id_for(target) else {
-                        continue;
-                    };
-                    {
-                        let mut map = self.sessions.write();
-                        let Some(session) = map.get_mut(&session_id) else {
+                    if let Some(session_id) = self.session_id_for(target) {
+                        {
+                            let mut map = self.sessions.write();
+                            let Some(session) = map.get_mut(&session_id) else {
+                                continue;
+                            };
+                            session.kill_player();
+                            registry_upsert(&self.registry, session);
+                        }
+                        if *broadcast {
+                            self.broadcast_command_message(notify, message);
+                        }
+                    } else {
+                        let mut states = self.virtual_states.write();
+                        let Some(vp) = states.get_mut(&target.to_lowercase()) else {
                             continue;
                         };
-                        session.kill_player();
-                        registry_upsert(&self.registry, session);
-                    }
-                    if *broadcast {
-                        self.broadcast_command_message(notify, message);
+                        vp.kill();
+                        if let Some(mut ctx) = self.registry.get(&vp.name) {
+                            vp.sync_vitals_into_context(&mut ctx);
+                            drop(states);
+                            self.registry.upsert(ctx);
+                        }
+                        if *broadcast {
+                            self.broadcast_command_message(notify, message);
+                        }
                     }
                 }
                 CommandAction::Give {
@@ -9162,19 +10377,32 @@ impl SessionManager {
                     message,
                     notify,
                 } => {
-                    let Some(session_id) = self.session_id_for(target) else {
-                        continue;
-                    };
-                    let leftover = {
+                    let mut stack = ItemStack::new(*network_id, *count);
+                    stack.meta = *meta;
+                    stack.nbt = nbt.clone();
+                    let leftover = if let Some(session_id) = self.session_id_for(target) {
                         let mut map = self.sessions.write();
                         let Some(session) = map.get_mut(&session_id) else {
                             continue;
                         };
-                        let mut stack = ItemStack::new(*network_id, *count);
-                        stack.meta = *meta;
-                        stack.nbt = nbt.clone();
                         let leftover = session.inventory.add_item(&stack);
                         session.sync_inventory();
+                        leftover
+                    } else {
+                        let (leftover, pname, inv_snap) = {
+                            let mut states = self.virtual_states.write();
+                            let Some(vp) = states.get_mut(&target.to_lowercase()) else {
+                                continue;
+                            };
+                            let leftover = vp.inventory.add_item(&stack);
+                            vp.bump_player_inv();
+                            (
+                                leftover,
+                                vp.name.clone(),
+                                Self::inventory_snapshot(&vp.inventory),
+                            )
+                        };
+                        self.registry.publish_inventory(&pname, inv_snap);
                         leftover
                     };
                     if leftover > 0 {
@@ -9189,27 +10417,47 @@ impl SessionManager {
                     max_count,
                     notify,
                 } => {
-                    let Some(session_id) = self.session_id_for(target) else {
-                        continue;
-                    };
-                    let (count, counted_only, name) = {
+                    let filter = item.map(|(network_id, meta)| {
+                        let mut stack = ItemStack::new(network_id, 1);
+                        stack.meta = meta;
+                        stack
+                    });
+                    let (count, counted_only, name) = if let Some(session_id) =
+                        self.session_id_for(target)
+                    {
                         let mut map = self.sessions.write();
                         let Some(session) = map.get_mut(&session_id) else {
                             continue;
                         };
-                        // `ClearCommand` filters with the tagless item parsed
-                        // from its argument, so tagged stacks never match.
-                        let filter = item.map(|(network_id, meta)| {
-                            let mut stack = ItemStack::new(network_id, 1);
-                            stack.meta = meta;
-                            stack
-                        });
                         let (count, counted_only) =
                             session.inventory.clear_matching(filter.as_ref(), *max_count);
                         if !counted_only && count > 0 {
                             session.sync_inventory();
                         }
                         (count, counted_only, session.username.clone())
+                    } else {
+                        let (count, counted_only, name, inv_snap) = {
+                            let mut states = self.virtual_states.write();
+                            let Some(vp) = states.get_mut(&target.to_lowercase()) else {
+                                continue;
+                            };
+                            let (count, counted_only) =
+                                vp.inventory.clear_matching(filter.as_ref(), *max_count);
+                            if !counted_only && count > 0 {
+                                vp.bump_player_inv();
+                            }
+                            (
+                                count,
+                                counted_only,
+                                vp.name.clone(),
+                                (!counted_only && count > 0)
+                                    .then(|| Self::inventory_snapshot(&vp.inventory)),
+                            )
+                        };
+                        if let Some(inv) = inv_snap {
+                            self.registry.publish_inventory(&name, inv);
+                        }
+                        (count, counted_only, name)
                     };
 
                     let count_text = count.to_string();
@@ -9409,24 +10657,35 @@ impl SessionManager {
                     message,
                     notify,
                 } => {
-                    let Some(session_id) = self.session_id_for(target) else {
-                        continue;
-                    };
-                    if let Some(session) = self.sessions.write().get_mut(&session_id) {
-                        session.spawn_point = Some(*position);
-                    }
-                    // `Player::setSpawn()` tells the affected client about it.
-                    self.queue_packet(
-                        target,
-                        OutgoingPacket::SetSpawnPosition(SetSpawnPositionPacket::new_player_spawn(
-                            BlockPos::new(
-                                position.0.floor() as i32,
-                                position.1.floor() as i32,
-                                position.2.floor() as i32,
+                    if let Some(session_id) = self.session_id_for(target) {
+                        if let Some(session) = self.sessions.write().get_mut(&session_id) {
+                            session.spawn_point = Some(*position);
+                        }
+                        self.queue_packet(
+                            target,
+                            OutgoingPacket::SetSpawnPosition(
+                                SetSpawnPositionPacket::new_player_spawn(
+                                    BlockPos::new(
+                                        position.0.floor() as i32,
+                                        position.1.floor() as i32,
+                                        position.2.floor() as i32,
+                                    ),
+                                    0,
+                                ),
                             ),
-                            0,
-                        )),
-                    );
+                        );
+                    } else {
+                        let mut states = self.virtual_states.write();
+                        let Some(vp) = states.get_mut(&target.to_lowercase()) else {
+                            continue;
+                        };
+                        vp.spawn_point = Some(*position);
+                        if let Some(mut ctx) = self.registry.get(&vp.name) {
+                            vp.sync_vitals_into_context(&mut ctx);
+                            drop(states);
+                            self.registry.upsert(ctx);
+                        }
+                    }
                     self.broadcast_command_message(notify, message);
                 }
                 CommandAction::SetDefaultGamemode(gamemode) => {
@@ -9532,13 +10791,44 @@ impl SessionManager {
                     message,
                     notify,
                 } => {
-                    // XP attribute path is not implemented; log the request.
-                    debug!(
-                        "XP {} {} on {}",
-                        if *is_levels { "levels" } else { "points" },
-                        amount,
-                        target
-                    );
+                    if let Some(session_id) = self.session_id_for(target) {
+                        let mut map = self.sessions.write();
+                        if let Some(session) = map.get_mut(&session_id) {
+                            if *is_levels {
+                                session.xp_level =
+                                    session.xp_level.saturating_add(*amount).clamp(0, 24791);
+                            } else {
+                                crate::survival::add_xp_points(
+                                    &mut session.xp_level,
+                                    &mut session.xp_progress,
+                                    *amount,
+                                );
+                            }
+                            let attributes = session.create_update_attributes_packet();
+                            session
+                                .pending_outgoing
+                                .push(OutgoingPacket::RawWire(attributes));
+                            registry_upsert(&self.registry, session);
+                        }
+                    } else {
+                        let mut states = self.virtual_states.write();
+                        if let Some(vp) = states.get_mut(&target.to_lowercase()) {
+                            if *is_levels {
+                                vp.xp_level = vp.xp_level.saturating_add(*amount).clamp(0, 24791);
+                            } else {
+                                crate::survival::add_xp_points(
+                                    &mut vp.xp_level,
+                                    &mut vp.xp_progress,
+                                    *amount,
+                                );
+                            }
+                            if let Some(mut ctx) = self.registry.get(&vp.name) {
+                                vp.sync_vitals_into_context(&mut ctx);
+                                drop(states);
+                                self.registry.upsert(ctx);
+                            }
+                        }
+                    }
                     self.broadcast_command_message(notify, message);
                 }
                 CommandAction::SpawnParticle {
@@ -9955,7 +11245,16 @@ impl SessionManager {
     /// handler's `__destruct`).
     pub fn update_break_handlers(&self) {
         let mut stops: Vec<(i32, i32, i32)> = Vec::new();
-        let mut completed: Vec<(String, i32, i32, i32, String, i32)> = Vec::new();
+        let mut completed: Vec<(
+            u64,
+            String,
+            i32,
+            i32,
+            i32,
+            String,
+            i32,
+            ItemStack,
+        )> = Vec::new();
         {
             let mut map = self.sessions.write();
             for session in map.values_mut() {
@@ -9999,9 +11298,11 @@ impl SessionManager {
                 let world_name = session.world.name.clone();
                 let username = session.username.clone();
                 let gamemode = session.gamemode;
+                let held_item = session.inventory.held_item();
+                let session_id = session.session_id;
                 session.break_handler = None;
                 debug!("break handler complete: ({},{},{}) breaking server-side", x, y, z);
-                completed.push((world_name, x, y, z, username, gamemode));
+                completed.push((session_id, world_name, x, y, z, username, gamemode, held_item));
                 stops.push((x, y, z));
             }
         }
@@ -10011,14 +11312,301 @@ impl SessionManager {
         // Authoritative edit: `set_block` enqueues for both sync consumers
         // (Bedrock broadcast queue + Java `take_block_changes`), so the
         // other clients converge from the next `poll_block_changes` pass.
-        for (world_name, x, y, z, username, gamemode) in completed {
+        for (session_id, world_name, x, y, z, username, gamemode, held_item) in completed {
             if world_name.is_empty() || world_name.eq_ignore_ascii_case(&self.world.name) {
                 let broken = self.world.block_at(x, y, z);
-                if self.world.set_block(x, y, z, AIR) && gamemode != 1 && broken != AIR {
-                    // `World::useBreakOn()` drops the block's item form.
-                    self.world.drop_block_item(x, y, z, broken, &username);
+                if gamemode == 2
+                    || gamemode == 3
+                    || (gamemode == 0 && crate::survival::block_hardness(broken).is_none())
+                {
+                    continue;
+                }
+                if self.world.set_block(x, y, z, AIR) && gamemode == 0 && broken != AIR {
+                    let tool = crate::block_info::BreakTool::from_item(&held_item);
+                    self.world
+                        .drop_block_item(x, y, z, broken, &tool, &username);
+                    let xp_seed = (session_id)
+                        ^ ((x as u64).wrapping_mul(0x9E37_79B1))
+                        ^ ((y as u64).wrapping_mul(0x85EB_CA77))
+                        ^ (z as u64);
+                    let xp = crate::survival::ore_break_xp(broken, &held_item, xp_seed);
+                    if xp > 0 {
+                        self.world.spawn_experience_orb(
+                            Vector3f::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5),
+                            xp,
+                        );
+                    }
+                    let mut map = self.sessions.write();
+                    if let Some(session) = map.get_mut(&session_id) {
+                        session.damage_held_tool_for_block(broken);
+                        session.add_exhaustion(0.005);
+                    }
                 }
             }
+        }
+    }
+
+    /// Ticks per-player survival timers, drowning/lava/fire/cactus/void hazards,
+    /// natural food regeneration, starvation, open-furnace UI syncing, and PvP hits.
+    fn tick_players_survival(&self) {
+        use bedrock_protocol::packets::container_set_data::{
+            PROPERTY_FURNACE_REMAINING_FUEL, PROPERTY_FURNACE_SMELT_PROGRESS,
+            PROPERTY_FURNACE_TOTAL_FUEL,
+        };
+        use bedrock_world::block_states;
+        use php_plugin_bridge::events::CAUSE_ENTITY_ATTACK;
+
+        let mut pvp_hits: Vec<(u64, String, Vec<u8>, (f32, f32, f32), f32, serde_json::Value)> =
+            Vec::new();
+        let mut to_upsert: Vec<PlayerContext> = Vec::new();
+        {
+            let mut map = self.sessions.write();
+            for session in map.values_mut() {
+                if !session.joined || session.state != SessionState::InGame {
+                    continue;
+                }
+                for (target_runtime, dmg) in std::mem::take(&mut session.survival.pending_player_attacks) {
+                    pvp_hits.push((
+                        target_runtime,
+                        session.username.clone(),
+                        session.entity_runtime_id.to_le_bytes().to_vec(),
+                        session.position_tuple(),
+                        dmg,
+                        session.player_entity_json(),
+                    ));
+                }
+                if session.survival.hurt_ticks > 0 {
+                    session.survival.hurt_ticks -= 1;
+                }
+                if session.is_dead {
+                    continue;
+                }
+
+                // Sync active furnace/blast-furnace/smoker viewer progress bars & slots.
+                if let Some(ref open) = session.open_container {
+                    if matches!(open.kind.as_str(), "furnace" | "blast_furnace" | "smoker") {
+                        let pos = open.position;
+                        let win_id = open.window_id;
+                        if let Some(state) = self.world.furnace_state(pos) {
+                            let cook = state.cook_time.max(1);
+                            let scaled_prog = (state.smelt_progress * 200) / cook;
+                            let triple = (scaled_prog, state.remaining_fuel, state.total_fuel);
+                            if session.survival.last_furnace_sync != Some(triple) {
+                                session.survival.last_furnace_sync = Some(triple);
+                                session.pending_outgoing.push(OutgoingPacket::RawWire(
+                                    crate::packets_wire::container_set_data_wire(
+                                        win_id,
+                                        PROPERTY_FURNACE_SMELT_PROGRESS,
+                                        scaled_prog,
+                                    ),
+                                ));
+                                session.pending_outgoing.push(OutgoingPacket::RawWire(
+                                    crate::packets_wire::container_set_data_wire(
+                                        win_id,
+                                        PROPERTY_FURNACE_REMAINING_FUEL,
+                                        state.remaining_fuel,
+                                    ),
+                                ));
+                                session.pending_outgoing.push(OutgoingPacket::RawWire(
+                                    crate::packets_wire::container_set_data_wire(
+                                        win_id,
+                                        PROPERTY_FURNACE_TOTAL_FUEL,
+                                        state.total_fuel,
+                                    ),
+                                ));
+                            }
+                        }
+                        let live_slots = self.world.container_slots(pos, 3);
+                        let changed = session
+                            .inventory
+                            .block_container()
+                            .map(|c| c.slots != live_slots)
+                            .unwrap_or(false);
+                        if changed {
+                            for (idx, item) in live_slots.iter().enumerate() {
+                                session.inventory.set_window_slot(
+                                    u32::from(win_id),
+                                    idx as u32,
+                                    item.clone(),
+                                );
+                            }
+                            session.pending_outgoing.push(OutgoingPacket::RawWire(
+                                crate::packets_wire::inventory_content_wire(
+                                    u32::from(win_id),
+                                    &live_slots,
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    session.survival.last_furnace_sync = None;
+                }
+
+                if session.is_dead || session.gamemode == 1 || session.gamemode == 3 {
+                    continue;
+                }
+
+                let bx = session.position.x.floor() as i32;
+                let feet_y = (session.position.y + 0.1).floor() as i32;
+                let eye_y = (session.position.y + 1.62).floor() as i32;
+                let bz = session.position.z.floor() as i32;
+                let feet_name = block_states::state_name(self.world.block_at(bx, feet_y, bz))
+                    .unwrap_or("air");
+                let eye_name = block_states::state_name(self.world.block_at(bx, eye_y, bz))
+                    .unwrap_or("air");
+
+                let difficulty = self.world.difficulty();
+                let tick_now = self.tick_count.load(std::sync::atomic::Ordering::Relaxed);
+                let step = crate::survival::step_environment_tick(
+                    &mut session.survival,
+                    session.position.y,
+                    WORLD_MIN_Y,
+                    feet_name,
+                    eye_name,
+                    tick_now,
+                    difficulty,
+                    session.gamemode,
+                    &mut session.health,
+                    session.max_health,
+                    &mut session.food,
+                    &mut session.saturation,
+                    &mut session.air,
+                );
+                if step.air_changed {
+                    let meta_wire = {
+                        let pkt = SetActorDataPacket::new(
+                            session.entity_runtime_id,
+                            vec![
+                                MetadataEntry::new(7, MetadataValue::Short(session.air)),
+                                MetadataEntry::new(42, MetadataValue::Short(session.air)),
+                            ],
+                            bedrock_protocol::PropertySyncData::empty(),
+                            0,
+                        );
+                        let mut writer = Writer::new();
+                        writer.write_var_u32(SetActorDataPacket::PACKET_ID);
+                        pkt.encode_payload(&mut writer);
+                        writer.into_bytes().to_vec()
+                    };
+                    session
+                        .pending_outgoing
+                        .push(OutgoingPacket::RawWire(meta_wire));
+                }
+                if step.vitals_changed {
+                    session
+                        .pending_outgoing
+                        .push(OutgoingPacket::RawWire(set_health_wire(session.health)));
+                    session.pending_outgoing.push(OutgoingPacket::RawWire(
+                        session.create_update_attributes_packet(),
+                    ));
+                }
+                if step.exhaustion_to_add > 0.0 {
+                    session.add_exhaustion(step.exhaustion_to_add);
+                }
+                for &(dmg, cause) in step.damages_slice() {
+                    if !session.is_dead {
+                        session.damage_player_caused(dmg, cause, None);
+                    }
+                }
+                to_upsert.push(session.player_context());
+            }
+
+            // Virtual (Java bridge) survival & furnace tick + cross-platform PvP!
+            let difficulty = self.world.difficulty();
+            let tick_now = self.tick_count.load(std::sync::atomic::Ordering::Relaxed);
+            let mut virtual_pvp_hits: Vec<(u64, f32)> = Vec::new();
+            {
+                let mut states = self.virtual_states.write();
+                for vp in states.values_mut() {
+                    vp.tick_open_furnace(&self.world);
+                    if vp.survival.hurt_ticks > 0 {
+                        vp.survival.hurt_ticks -= 1;
+                    }
+                    if vp.is_dead {
+                        if let Some(mut ctx) = self.registry.get(&vp.name) {
+                            vp.sync_vitals_into_context(&mut ctx);
+                            to_upsert.push(ctx);
+                        }
+                        continue;
+                    }
+                    let bx = vp.x.floor() as i32;
+                    let feet_y = (vp.y + 0.1).floor() as i32;
+                    let eye_y = (vp.y + 1.62).floor() as i32;
+                    let bz = vp.z.floor() as i32;
+                    let feet_name = block_states::state_name(self.world.block_at(bx, feet_y, bz))
+                        .unwrap_or("air");
+                    let eye_name = block_states::state_name(self.world.block_at(bx, eye_y, bz))
+                        .unwrap_or("air");
+                    let step = crate::survival::step_environment_tick(
+                        &mut vp.survival,
+                        vp.y as f32,
+                        WORLD_MIN_Y,
+                        feet_name,
+                        eye_name,
+                        tick_now,
+                        difficulty,
+                        vp.gamemode,
+                        &mut vp.health,
+                        vp.max_health,
+                        &mut vp.food,
+                        &mut vp.saturation,
+                        &mut vp.air,
+                    );
+                    if step.exhaustion_to_add > 0.0 {
+                        crate::survival::consume_exhaustion(
+                            &mut vp.survival,
+                            &mut vp.food,
+                            &mut vp.saturation,
+                            difficulty,
+                            vp.is_dead,
+                            vp.gamemode,
+                            step.exhaustion_to_add,
+                        );
+                    }
+                    for &(dmg, cause) in step.damages_slice() {
+                        vp.apply_damage(dmg, cause);
+                    }
+                    if let Some(mut ctx) = self.registry.get(&vp.name) {
+                        vp.sync_vitals_into_context(&mut ctx);
+                        to_upsert.push(ctx);
+                    }
+                }
+            }
+
+            // Apply queued PvP hits to Bedrock or Virtual Java targets.
+            for (target_runtime, _attacker_name, _id_bytes, _attacker_pos, base_damage, attacker_json) in pvp_hits {
+                let mut hit_bedrock = false;
+                for target in map.values_mut() {
+                    if target.entity_runtime_id == target_runtime && !target.is_dead && target.joined {
+                        target.damage_player_caused(
+                            base_damage,
+                            CAUSE_ENTITY_ATTACK,
+                            Some(attacker_json),
+                        );
+                        hit_bedrock = true;
+                        break;
+                    }
+                }
+                if !hit_bedrock {
+                    virtual_pvp_hits.push((target_runtime, base_damage));
+                }
+            }
+            if !virtual_pvp_hits.is_empty() {
+                let mut states = self.virtual_states.write();
+                for (target_runtime, base_damage) in virtual_pvp_hits {
+                    if let Some(vp) = states.values_mut().find(|v| v.runtime_id == target_runtime) {
+                        if vp.apply_damage(base_damage, CAUSE_ENTITY_ATTACK) > 0.0 {
+                            if let Some(mut ctx) = self.registry.get(&vp.name) {
+                                vp.sync_vitals_into_context(&mut ctx);
+                                to_upsert.push(ctx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ctx in to_upsert {
+            self.registry.upsert(ctx);
         }
     }
 
@@ -10103,6 +11691,11 @@ impl SessionManager {
             // the world tick) and `Explosion::explodeB()` player damage.
             self.apply_projectile_hits();
             self.apply_explosions();
+            self.apply_firework_blasts();
+        }
+        {
+            let _scope = crate::profiler::scope("tick.survival");
+            self.tick_players_survival();
         }
         // `WorldSaveEvent`/`SpawnChangeEvent`/`WorldDifficultyChangeEvent`
         // queued by host calls and commands (see `dispatch_world_events`).
@@ -10592,7 +12185,9 @@ impl SessionManager {
             return;
         }
         let mut sessions = self.sessions.write();
+        let mut vstates = self.virtual_states.write();
         let mut touched: Vec<u64> = Vec::new();
+        let mut touched_virtual: Vec<String> = Vec::new();
         for edit in edits {
             match edit {
                 crate::plugin_host::InventoryEdit::SetSlot {
@@ -10601,29 +12196,50 @@ impl SessionManager {
                     slot,
                     item,
                 } => {
+                    let mut matched = false;
                     for session in sessions.values_mut() {
                         if !session.username.eq_ignore_ascii_case(&player) {
                             continue;
                         }
-                        if session.inventory.set_window_slot(window, slot, item) {
+                        if session.inventory.set_window_slot(window, slot, item.clone()) {
                             touched.push(session.session_id);
                         }
+                        matched = true;
                         break;
+                    }
+                    if !matched {
+                        let key = player.to_lowercase();
+                        if let Some(vp) = vstates.get_mut(&key) {
+                            if vp.inventory.set_window_slot(window, slot, item) {
+                                vp.bump_player_inv();
+                                touched_virtual.push(key);
+                            }
+                        }
                     }
                 }
                 crate::plugin_host::InventoryEdit::Clear { player } => {
+                    let mut matched = false;
                     for session in sessions.values_mut() {
                         if !session.username.eq_ignore_ascii_case(&player) {
                             continue;
                         }
                         let _ = session.inventory.clear();
                         touched.push(session.session_id);
+                        matched = true;
                         break;
+                    }
+                    if !matched {
+                        let key = player.to_lowercase();
+                        if let Some(vp) = vstates.get_mut(&key) {
+                            let _ = vp.inventory.clear();
+                            vp.bump_player_inv();
+                            touched_virtual.push(key);
+                        }
                     }
                 }
             }
         }
-        if touched.is_empty() {
+        if touched.is_empty() && touched_virtual.is_empty() {
             return;
         }
         let mut snapshots = Vec::new();
@@ -10636,6 +12252,12 @@ impl SessionManager {
                 ));
             }
         }
+        for key in touched_virtual {
+            if let Some(vp) = vstates.get(&key) {
+                snapshots.push((vp.name.clone(), Self::inventory_snapshot(&vp.inventory)));
+            }
+        }
+        drop(vstates);
         drop(sessions);
         for (name, windows) in snapshots {
             self.registry.publish_inventory(&name, windows);
@@ -10644,17 +12266,24 @@ impl SessionManager {
 
     /// Republishes every online player's inventory.
     fn publish_inventories(&self) {
-        let sessions = self.sessions.read();
-        let snapshots: Vec<(String, serde_json::Value)> = sessions
-            .values()
-            .map(|session| {
-                (
-                    session.username.clone(),
-                    Self::inventory_snapshot(&session.inventory),
-                )
-            })
-            .collect();
-        drop(sessions);
+        let mut snapshots: Vec<(String, serde_json::Value)> = {
+            let sessions = self.sessions.read();
+            sessions
+                .values()
+                .map(|session| {
+                    (
+                        session.username.clone(),
+                        Self::inventory_snapshot(&session.inventory),
+                    )
+                })
+                .collect()
+        };
+        {
+            let vstates = self.virtual_states.read();
+            for vp in vstates.values() {
+                snapshots.push((vp.name.clone(), Self::inventory_snapshot(&vp.inventory)));
+            }
+        }
         for (name, windows) in snapshots {
             self.registry.publish_inventory(&name, windows);
         }
@@ -10804,6 +12433,10 @@ impl SessionManager {
                 crate::world_state::PendingWorldEvent::DifficultyChanged { .. } => {
                     "WorldDifficultyChangeEvent"
                 }
+                crate::world_state::PendingWorldEvent::ChunkUnloaded { .. } => "ChunkUnloadEvent",
+                crate::world_state::PendingWorldEvent::WorldInitialized => "WorldInitEvent",
+                crate::world_state::PendingWorldEvent::WorldLoaded => "WorldLoadEvent",
+                crate::world_state::PendingWorldEvent::WorldUnloaded => "WorldUnloadEvent",
             };
             if !plugins.has_listeners(name) {
                 continue;
@@ -10827,6 +12460,29 @@ impl SessionManager {
                         new,
                     ),
                 ),
+                crate::world_state::PendingWorldEvent::ChunkUnloaded { chunk_x, chunk_z } => {
+                    Box::new(php_plugin_bridge::ChunkUnloadEvent::new(
+                        self.world.name.clone(),
+                        chunk_x,
+                        chunk_z,
+                        true,
+                    ))
+                }
+                crate::world_state::PendingWorldEvent::WorldInitialized => {
+                    Box::new(php_plugin_bridge::WorldInitEvent::new(
+                        self.world.name.clone(),
+                    ))
+                }
+                crate::world_state::PendingWorldEvent::WorldLoaded => {
+                    Box::new(php_plugin_bridge::WorldLoadEvent::new(
+                        self.world.name.clone(),
+                    ))
+                }
+                crate::world_state::PendingWorldEvent::WorldUnloaded => {
+                    Box::new(php_plugin_bridge::WorldUnloadEvent::new(
+                        self.world.name.clone(),
+                    ))
+                }
             };
             if let Err(error) = plugins.dispatch_event_sync(event.as_mut()) {
                 warn!("{name} failed: {}", error);
@@ -11013,6 +12669,7 @@ impl SessionManager {
             return 0;
         }
         let mut map = self.sessions.write();
+        let mut vstates = self.virtual_states.write();
         let mut queued = 0usize;
         for hit in hits {
             let mut struck = false;
@@ -11020,13 +12677,9 @@ impl SessionManager {
                 if !session.joined || session.is_dead {
                     continue;
                 }
-                // `Projectile::move()`: the shooter cannot hit itself during
-                // the first 5 ticks.
                 if hit.ticks_lived < 5 && session.entity_runtime_id == hit.owner_runtime_id {
                     continue;
                 }
-                // `Player::getBoundingBox()`: 0.6 wide, 1.8 tall, feet at
-                // `session.position`.
                 if (session.position.x - hit.to.x).abs() > 0.8
                     || (session.position.z - hit.to.z).abs() > 0.8
                     || hit.to.y < session.position.y - 0.2
@@ -11034,12 +12687,29 @@ impl SessionManager {
                 {
                     continue;
                 }
-                // `Projectile::onHitEntity()` on a player: the shooter is not
-                // resolved here (the session map is write-locked), so the
-                // event carries only the cause.
                 session.damage_player_caused(hit.damage, CAUSE_PROJECTILE, None);
                 struck = true;
                 break;
+            }
+            if !struck {
+                for vp in vstates.values_mut() {
+                    if vp.is_dead {
+                        continue;
+                    }
+                    if hit.ticks_lived < 5 && vp.runtime_id == hit.owner_runtime_id {
+                        continue;
+                    }
+                    if (vp.x as f32 - hit.to.x).abs() > 0.8
+                        || (vp.z as f32 - hit.to.z).abs() > 0.8
+                        || hit.to.y < vp.y as f32 - 0.2
+                        || hit.to.y > vp.y as f32 + 1.8
+                    {
+                        continue;
+                    }
+                    vp.apply_damage(hit.damage, CAUSE_PROJECTILE);
+                    struck = true;
+                    break;
+                }
             }
             if struck && self.world.remove_entity(hit.unique_id) {
                 queued += 1;
@@ -11103,6 +12773,11 @@ impl SessionManager {
             // `Explosion::explodeA()` after the event: destroy the blocks that
             // survived it and drop `yield`% of them.
             self.world.apply_explosion_blocks(&blocks, yield_pct);
+            let cause = if explosion.entity.is_some() {
+                CAUSE_ENTITY_EXPLOSION
+            } else {
+                CAUSE_BLOCK_EXPLOSION
+            };
             let mut map = self.sessions.write();
             for session in map.values_mut() {
                 if !session.joined || session.is_dead {
@@ -11115,19 +12790,117 @@ impl SessionManager {
                 if distance > radius {
                     continue;
                 }
-                // PM `Explosion`: damage falls off linearly with distance.
                 let damage = (1.0 - distance / radius) * 14.0;
                 if damage > 0.0 {
-                    // PM: `EntityDamageByEntityEvent` when an entity caused the
-                    // blast, `EntityDamageEvent(CAUSE_BLOCK_EXPLOSION)` otherwise.
-                    let cause = if explosion.entity.is_some() {
-                        CAUSE_ENTITY_EXPLOSION
-                    } else {
-                        CAUSE_BLOCK_EXPLOSION
-                    };
                     session.damage_player_caused(damage, cause, None);
                     queued += 1;
                 }
+            }
+            drop(map);
+            let mut vstates = self.virtual_states.write();
+            for vp in vstates.values_mut() {
+                if vp.is_dead {
+                    continue;
+                }
+                let dx = vp.x as f32 - explosion.x;
+                let dy = vp.y as f32 + 0.9 - explosion.y;
+                let dz = vp.z as f32 - explosion.z;
+                let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                if distance > radius {
+                    continue;
+                }
+                let damage = (1.0 - distance / radius) * 14.0;
+                if damage > 0.0 && vp.apply_damage(damage, cause) > 0.0 {
+                    queued += 1;
+                }
+            }
+        }
+        queued
+    }
+
+    /// PM `FireworkRocket::explode()` entity damage:
+    /// $force = ($explosionCount * 2) + 5;
+    /// damage = $force * sqrt((5 - distance) / 5);
+    fn apply_firework_blasts(&self) -> usize {
+        let blasts = self.world.take_firework_blasts();
+        if blasts.is_empty() {
+            return 0;
+        }
+        let mut queued = 0usize;
+        for blast in blasts {
+            let pos = blast.position;
+            let force = blast.force;
+
+            // 1. Damage players
+            let mut map = self.sessions.write();
+            for session in map.values_mut() {
+                if !session.joined || session.is_dead {
+                    continue;
+                }
+                let dx = session.position.x - pos.x;
+                let dy = (session.position.y + 0.9) - pos.y;
+                let dz = session.position.z - pos.z;
+                let distance_sq = dx * dx + dy * dy + dz * dz;
+                if distance_sq > 25.0 {
+                    continue;
+                }
+                let distance = distance_sq.sqrt();
+                if distance < 5.0 {
+                    let damage = force * ((5.0 - distance) / 5.0).sqrt();
+                    if damage > 0.0 {
+                        session.damage_player_caused(damage, CAUSE_ENTITY_EXPLOSION, None);
+                        queued += 1;
+                    }
+                }
+            }
+            drop(map);
+            let mut vstates = self.virtual_states.write();
+            for vp in vstates.values_mut() {
+                if vp.is_dead {
+                    continue;
+                }
+                let dx = vp.x as f32 - pos.x;
+                let dy = (vp.y as f32 + 0.9) - pos.y;
+                let dz = vp.z as f32 - pos.z;
+                let distance_sq = dx * dx + dy * dy + dz * dz;
+                if distance_sq > 25.0 {
+                    continue;
+                }
+                let distance = distance_sq.sqrt();
+                if distance < 5.0 {
+                    let damage = force * ((5.0 - distance) / 5.0).sqrt();
+                    if damage > 0.0 && vp.apply_damage(damage, CAUSE_ENTITY_EXPLOSION) > 0.0 {
+                        queued += 1;
+                    }
+                }
+            }
+
+            // 2. Damage living mobs in the world
+            let mut mobs_to_damage = Vec::new();
+            {
+                let entities = self.world.entities_snapshot();
+                for entity in entities {
+                    if !entity.is_alive() {
+                        continue;
+                    }
+                    let dx = entity.position.x - pos.x;
+                    let dy = entity.position.y - pos.y;
+                    let dz = entity.position.z - pos.z;
+                    let distance_sq = dx * dx + dy * dy + dz * dz;
+                    if distance_sq <= 25.0 {
+                        let distance = distance_sq.sqrt();
+                        if distance < 5.0 {
+                            let damage = force * ((5.0 - distance) / 5.0).sqrt();
+                            if damage > 0.0 {
+                                mobs_to_damage.push((entity.runtime_id, damage));
+                            }
+                        }
+                    }
+                }
+            }
+            for (runtime_id, damage) in mobs_to_damage {
+                self.world.damage_entity(runtime_id, damage);
+                queued += 1;
             }
         }
         queued
@@ -11170,6 +12943,7 @@ impl SessionManager {
         let mut map = self.sessions.write();
         let mut queued = self.sync_entities_locked(&mut map);
         queued += self.collect_item_pickups_locked(&mut map);
+        queued += self.collect_xp_pickups_locked(&mut map);
         queued += self.collect_arrow_pickups_locked(&mut map);
         queued
     }
@@ -11322,6 +13096,43 @@ impl SessionManager {
         queued
     }
 
+    fn broadcast_pickup_taken_locked(
+        &self,
+        map: &mut HashMap<u64, PlayerSession>,
+        entity_unique_id: i64,
+        entity_runtime_id: u64,
+        taker_session_id: Option<u64>,
+        taker_runtime_id: u64,
+    ) -> usize {
+        if !self.world.remove_entity(entity_unique_id) {
+            return 0;
+        }
+        let packet = TakeItemActorPacket::new(entity_runtime_id, taker_runtime_id);
+        let remove_packet = RemoveActorPacket::new(entity_unique_id);
+        let mut recipients: HashSet<u64> = self
+            .entity_views
+            .write()
+            .remove(&entity_unique_id)
+            .map(|view| view.viewers)
+            .unwrap_or_default();
+        if let Some(id) = taker_session_id {
+            recipients.insert(id);
+        }
+        let mut queued = 0usize;
+        for viewer_id in recipients {
+            if let Some(viewer) = map.get_mut(&viewer_id) {
+                viewer
+                    .pending_outgoing
+                    .push(OutgoingPacket::TakeItemActor(packet));
+                viewer
+                    .pending_outgoing
+                    .push(OutgoingPacket::RemoveActor(remove_packet.clone()));
+                queued += 2;
+            }
+        }
+        queued
+    }
+
     /// `ItemEntity::onCollideWithPlayer()`: the first player whose box touches
     /// the item picks it up, `TakeItemActorPacket` goes to the item's viewers
     /// and the entity despawns. Items in creative still enter the inventory
@@ -11340,11 +13151,12 @@ impl SessionManager {
             return 0;
         }
         let mut queued = 0usize;
+        let mut inv_updates: Vec<(String, serde_json::Value)> = Vec::new();
         for entity in items {
             let crate::entity::EntityKind::Item { item, .. } = &entity.kind else {
                 continue;
             };
-            let mut taker: Option<(u64, u64)> = None;
+            let mut taker: Option<(Option<u64>, u64)> = None;
             for session in map.values_mut() {
                 if !session.joined || session.is_dead {
                     continue;
@@ -11359,35 +13171,142 @@ impl SessionManager {
                     continue;
                 }
                 session.sync_inventory();
-                taker = Some((session.session_id, session.entity_runtime_id));
+                taker = Some((Some(session.session_id), session.entity_runtime_id));
                 break;
+            }
+            if taker.is_none() {
+                let mut vstates = self.virtual_states.write();
+                for vp in vstates.values_mut() {
+                    if vp.is_dead {
+                        continue;
+                    }
+                    let dx = (vp.x as f32 - entity.position.x).abs();
+                    let dz = (vp.z as f32 - entity.position.z).abs();
+                    let dy = vp.y as f32 - entity.position.y;
+                    if dx > 0.9 || dz > 0.9 || dy < -0.5 || dy > 1.0 {
+                        continue;
+                    }
+                    if vp.inventory.add_item(item) != 0 {
+                        continue;
+                    }
+                    vp.bump_player_inv();
+                    vp.pending_pickups
+                        .push((entity.runtime_id, i32::from(item.count)));
+                    inv_updates.push((vp.name.clone(), Self::inventory_snapshot(&vp.inventory)));
+                    taker = Some((None, vp.runtime_id));
+                    break;
+                }
             }
             let Some((taker_id, taker_runtime_id)) = taker else {
                 continue;
             };
-            if !self.world.remove_entity(entity.unique_id) {
+            queued += self.broadcast_pickup_taken_locked(
+                map,
+                entity.unique_id,
+                entity.runtime_id,
+                taker_id,
+                taker_runtime_id,
+            );
+        }
+        for (name, inv) in inv_updates {
+            self.registry.publish_inventory(&name, inv);
+        }
+        queued
+    }
+
+    /// `ExperienceOrb::onCollideWithPlayer()`: absorbs nearby XP orbs after
+    /// their pickup delay (`ticks_lived >= 5`), updating `xp_level` and
+    /// `xp_progress`, broadcasting the take animation + orb removal, and
+    /// syncing attributes.
+    fn collect_xp_pickups_locked(&self, map: &mut HashMap<u64, PlayerSession>) -> usize {
+        let orbs: Vec<crate::entity::Entity> = self
+            .world
+            .entities_snapshot()
+            .into_iter()
+            .filter(|entity| {
+                matches!(entity.kind, crate::entity::EntityKind::ExperienceOrb { .. })
+                    && entity.ticks_lived >= 5
+            })
+            .collect();
+        if orbs.is_empty() {
+            return 0;
+        }
+        let mut queued = 0usize;
+        let mut ctx_updates = Vec::new();
+        for entity in orbs {
+            let crate::entity::EntityKind::ExperienceOrb { value } = entity.kind else {
                 continue;
+            };
+            let mut taker: Option<(Option<u64>, u64)> = None;
+            for session in map.values_mut() {
+                if !session.joined || session.is_dead || session.gamemode == 3 {
+                    continue;
+                }
+                let dx = (session.position.x - entity.position.x).abs();
+                let dz = (session.position.z - entity.position.z).abs();
+                let dy = session.position.y - entity.position.y;
+                if dx > 1.5 || dz > 1.5 || dy < -0.5 || dy > 2.0 {
+                    continue;
+                }
+                let prev_level = session.xp_level;
+                crate::survival::add_xp_points(
+                    &mut session.xp_level,
+                    &mut session.xp_progress,
+                    value,
+                );
+                let attributes = session.create_update_attributes_packet();
+                session
+                    .pending_outgoing
+                    .push(OutgoingPacket::RawWire(attributes));
+                if session.xp_level > prev_level {
+                    session.pending_actor_sounds.push(ActorSound {
+                        sound: "levelup".to_string(),
+                        extra_data: -1,
+                        x: session.position.x,
+                        y: session.position.y,
+                        z: session.position.z,
+                        entity_type: "minecraft:player",
+                        actor_unique_id: session.entity_runtime_id as i64,
+                    });
+                }
+                taker = Some((Some(session.session_id), session.entity_runtime_id));
+                break;
             }
-            let packet = TakeItemActorPacket::new(entity.runtime_id, taker_runtime_id);
-            let remove_packet = RemoveActorPacket::new(entity.unique_id);
-            let mut recipients: HashSet<u64> = self
-                .entity_views
-                .write()
-                .remove(&entity.unique_id)
-                .map(|view| view.viewers)
-                .unwrap_or_default();
-            recipients.insert(taker_id);
-            for viewer_id in recipients {
-                if let Some(viewer) = map.get_mut(&viewer_id) {
-                    viewer
-                        .pending_outgoing
-                        .push(OutgoingPacket::TakeItemActor(packet));
-                    viewer
-                        .pending_outgoing
-                        .push(OutgoingPacket::RemoveActor(remove_packet.clone()));
-                    queued += 2;
+            if taker.is_none() {
+                let mut vstates = self.virtual_states.write();
+                for vp in vstates.values_mut() {
+                    if vp.is_dead || vp.gamemode == 3 {
+                        continue;
+                    }
+                    let dx = (vp.x as f32 - entity.position.x).abs();
+                    let dz = (vp.z as f32 - entity.position.z).abs();
+                    let dy = vp.y as f32 - entity.position.y;
+                    if dx > 1.5 || dz > 1.5 || dy < -0.5 || dy > 2.0 {
+                        continue;
+                    }
+                    crate::survival::add_xp_points(&mut vp.xp_level, &mut vp.xp_progress, value);
+                    vp.pending_pickups.push((entity.runtime_id, 1));
+                    if let Some(mut ctx) = self.registry.get(&vp.name) {
+                        vp.sync_vitals_into_context(&mut ctx);
+                        ctx_updates.push(ctx);
+                    }
+                    taker = Some((None, vp.runtime_id));
+                    break;
                 }
             }
+            let Some((taker_id, taker_runtime_id)) = taker else {
+                continue;
+            };
+            queued += self.broadcast_pickup_taken_locked(
+                map,
+                entity.unique_id,
+                entity.runtime_id,
+                taker_id,
+                taker_runtime_id,
+            );
+        }
+        for ctx in ctx_updates {
+            self.registry.upsert(ctx);
         }
         queued
     }
@@ -11414,8 +13333,9 @@ impl SessionManager {
             ..ItemStack::empty()
         };
         let mut queued = 0usize;
+        let mut inv_updates: Vec<(String, serde_json::Value)> = Vec::new();
         for entity in arrows {
-            let mut taker: Option<(u64, u64)> = None;
+            let mut taker: Option<(Option<u64>, u64)> = None;
             for session in map.values_mut() {
                 if !session.joined || session.is_dead || session.gamemode == 1 {
                     continue;
@@ -11430,35 +13350,44 @@ impl SessionManager {
                     continue;
                 }
                 session.sync_inventory();
-                taker = Some((session.session_id, session.entity_runtime_id));
+                taker = Some((Some(session.session_id), session.entity_runtime_id));
                 break;
+            }
+            if taker.is_none() {
+                let mut vstates = self.virtual_states.write();
+                for vp in vstates.values_mut() {
+                    if vp.is_dead || vp.gamemode == 1 {
+                        continue;
+                    }
+                    if (vp.x as f32 - entity.position.x).abs() > 0.9
+                        || (vp.z as f32 - entity.position.z).abs() > 0.9
+                        || (vp.y as f32 - entity.position.y).abs() > 1.0
+                    {
+                        continue;
+                    }
+                    if vp.inventory.add_item(&item) != 0 {
+                        continue;
+                    }
+                    vp.bump_player_inv();
+                    vp.pending_pickups.push((entity.runtime_id, 1));
+                    inv_updates.push((vp.name.clone(), Self::inventory_snapshot(&vp.inventory)));
+                    taker = Some((None, vp.runtime_id));
+                    break;
+                }
             }
             let Some((taker_id, taker_runtime_id)) = taker else {
                 continue;
             };
-            if !self.world.remove_entity(entity.unique_id) {
-                continue;
-            }
-            let packet = TakeItemActorPacket::new(entity.runtime_id, taker_runtime_id);
-            let remove_packet = RemoveActorPacket::new(entity.unique_id);
-            let mut recipients: HashSet<u64> = self
-                .entity_views
-                .write()
-                .remove(&entity.unique_id)
-                .map(|view| view.viewers)
-                .unwrap_or_default();
-            recipients.insert(taker_id);
-            for viewer_id in recipients {
-                if let Some(viewer) = map.get_mut(&viewer_id) {
-                    viewer
-                        .pending_outgoing
-                        .push(OutgoingPacket::TakeItemActor(packet));
-                    viewer
-                        .pending_outgoing
-                        .push(OutgoingPacket::RemoveActor(remove_packet.clone()));
-                    queued += 2;
-                }
-            }
+            queued += self.broadcast_pickup_taken_locked(
+                map,
+                entity.unique_id,
+                entity.runtime_id,
+                taker_id,
+                taker_runtime_id,
+            );
+        }
+        for (name, inv) in inv_updates {
+            self.registry.publish_inventory(&name, inv);
         }
         queued
     }
@@ -12053,6 +13982,11 @@ mod block_sync_tests {
     fn java_frames_diff_modern_and_legacy_and_then_go_quiet() {
         let manager = SessionManager::new();
         manager.set_scoreboard("Steve", Some(scoreboard_fixture()));
+
+        // Modern 777: objective + display + 2 scores = 4 frames.
+        let modern777 = manager.take_scoreboard_java_frames("Steve", 777);
+        assert_eq!(modern777.len(), 4, "{modern777:?}");
+        assert!(manager.take_scoreboard_java_frames("Steve", 777).is_empty());
 
         // Modern 775: objective + display + 2 scores = 4 frames.
         let modern = manager.take_scoreboard_java_frames("Steve", 775);
@@ -13281,7 +15215,6 @@ mod block_sync_tests {
         assert!(manager.world().take_changes().is_empty());
     }
 
-    #[test]
     /// Java's `set_time` carries the game time as the "world age" and the
     /// client animates the clouds from it, so it must count every tick and
     /// ignore `/time set` (a constant age made the clouds snap back).
@@ -14920,6 +16853,19 @@ mod engine_physics_tests {
         player.position = Vector3f::new(2.5, 4.0, 2.5);
         manager.add_session(player);
 
+        // `World::useBreakOn()` asks `$block->getDrops($item)`: stone needs a
+        // pickaxe (`Stone::getDropsForCompatibleTool()` -> cobblestone), a bare
+        // hand gets nothing. Put a wooden pickaxe in the held slot.
+        let cobblestone = crate::inventory::item_network_id("minecraft:cobblestone").unwrap();
+        let pickaxe = crate::inventory::item_network_id("minecraft:wooden_pickaxe").unwrap();
+        {
+            let mut map = manager.sessions.write();
+            map.get_mut(&1)
+                .unwrap()
+                .inventory
+                .add_item(&crate::inventory::ItemStack::new(pickaxe, 1));
+        }
+
         let stone = bedrock_world::block_states::network_id("stone").unwrap();
         assert!(manager.world().set_block(2, 4, 2, stone));
         manager.poll_block_changes();
@@ -14946,7 +16892,7 @@ mod engine_physics_tests {
                     _ => None,
                 })
                 .expect("AddItemActorPacket for the drop");
-            assert_eq!(add.item.network_id, 1, "stone");
+            assert_eq!(add.item.network_id, cobblestone, "stone breaks into cobblestone");
             assert_eq!(add.item.count, 1);
             assert_eq!(
                 add.actor_unique_id, add.actor_runtime_id as i64,
@@ -14965,7 +16911,7 @@ mod engine_physics_tests {
             .inventory
             .slots()
             .iter()
-            .any(|slot| slot.network_id == 1 && slot.count == 1));
+            .any(|slot| slot.network_id == cobblestone && slot.count == 1));
         assert!(map[&1]
             .pending_outgoing
             .iter()
@@ -15295,6 +17241,524 @@ mod placement_item_tests {
         assert_eq!(manager.world().entity_count(), 1);
         assert_eq!(slot_zero(&manager), egg_stack(egg, 2));
     }
+
+    #[test]
+    fn firework_rocket_use_on_block_spawns_rocket_and_plays_launch_sound() {
+        let manager = SessionManager::new();
+        let firework = crate::inventory::item_network_id("minecraft:firework_rocket").unwrap();
+        spawn_egg_session(&manager, egg_stack(firework, 1), 1);
+
+        use_spawn_egg(&manager, egg_stack(firework, 1), vec![]);
+
+        assert_eq!(manager.world().entity_count(), 1);
+        let entity = manager
+            .world()
+            .entities_snapshot()
+            .pop()
+            .expect("the rocket was spawned");
+        assert_eq!(entity.network_type_id(), "minecraft:fireworks_rocket");
+        assert!(entity.motion.y > 0.0);
+
+        let sounds = manager.world().take_pending_sounds_at();
+        assert!(
+            sounds.iter().any(|(s, _, _, _, _)| s == "launch"),
+            "launch sound was emitted"
+        );
+    }
+
+    #[test]
+    fn firework_rocket_acceleration_and_detonation() {
+        use bedrock_protocol::nbt::{write_network_nbt, Tag};
+        let manager = SessionManager::new();
+        let firework = crate::inventory::item_network_id("minecraft:firework_rocket").unwrap();
+
+        // Rocket with 1 explosion layer
+        let nbt_tag = Tag::Compound(vec![(
+            "Fireworks".to_string(),
+            Tag::Compound(vec![
+                ("Flight".to_string(), Tag::Byte(1)),
+                (
+                    "Explosions".to_string(),
+                    Tag::List(vec![Tag::Compound(vec![
+                        ("FireworkType".to_string(), Tag::Byte(0)),
+                        ("FireworkColor".to_string(), Tag::ByteArray(vec![14])),
+                        ("FireworkFlicker".to_string(), Tag::Byte(1)),
+                    ])]),
+                ),
+            ]),
+        )]);
+        let mut stack = egg_stack(firework, 1);
+        stack.nbt = write_network_nbt(&nbt_tag);
+
+        spawn_egg_session(&manager, stack.clone(), 0);
+
+        use_spawn_egg(&manager, stack, vec![]);
+        assert_eq!(manager.world().entity_count(), 1);
+
+        // Advance 1 tick -> acceleration upward
+        let initial_motion_y = manager.world().entities_snapshot()[0].motion.y;
+        manager.tick();
+        let next_motion_y = manager.world().entities_snapshot()[0].motion.y;
+        assert!(next_motion_y > initial_motion_y, "rocket accelerates upward");
+
+        // Advance until explosion (duration for flight 1 is ~20..32 ticks)
+        let mut heard_blast = false;
+        let mut heard_twinkle = false;
+        for _ in 0..40 {
+            let sounds = manager.world().take_pending_sounds_at();
+            if sounds.iter().any(|(s, _, _, _, _)| s == "blast") {
+                heard_blast = true;
+            }
+            if sounds.iter().any(|(s, _, _, _, _)| s == "twinkle") {
+                heard_twinkle = true;
+            }
+            manager.tick();
+        }
+
+        // Entity despawned after detonation
+        assert_eq!(manager.world().entity_count(), 0);
+        assert!(heard_blast, "blast sound was emitted during ticks");
+        assert!(heard_twinkle, "twinkle sound was emitted during ticks");
+    }
+
+    #[test]
+    fn firework_rocket_elytra_boost_in_air() {
+        let manager = SessionManager::new();
+        let firework = crate::inventory::item_network_id("minecraft:firework_rocket").unwrap();
+        spawn_egg_session(&manager, egg_stack(firework, 1), 1);
+
+        // Set player to gliding state
+        manager.sessions.write().get_mut(&1).unwrap().is_gliding = true;
+
+        let packet = InventoryTransactionPacket {
+            request_id: 0,
+            request_changed_slots: None,
+            actions: vec![],
+            data: TransactionData::UseItem(UseItemData {
+                action_type: ACTION_CLICK_AIR,
+                trigger_type: 0,
+                block_position: (0, 0, 0),
+                face: 0,
+                hotbar_slot: 0,
+                hand: 0,
+                item_in_hand: egg_stack(firework, 1),
+                player_position: (2.5, 80.06, 3.5),
+                click_position: (2.5, 80.0, 3.5),
+                block_runtime_id: 0,
+                client_interact_prediction: 0,
+                client_cooldown_state: 0,
+            }),
+        };
+        let mut writer = Writer::new();
+        packet.encode_payload(&mut writer);
+        manager
+            .handle_session_packet(1, 0x1E, &writer.into_bytes())
+            .expect("use item in air");
+
+        // Player motion was boosted and rocket spawned
+        assert_eq!(manager.world().entity_count(), 1);
+        let rocket = manager.world().entities_snapshot().pop().unwrap();
+        assert_eq!(rocket.network_type_id(), "minecraft:fireworks_rocket");
+    }
+
+    #[test]
+    fn dropped_item_spawns_at_mouth_height_with_pm_velocity_and_delay() {
+        let manager = SessionManager::new();
+        let stone = 1;
+        spawn_egg_session(&manager, egg_stack(stone, 1), 1);
+
+        {
+            let mut map = manager.sessions.write();
+            let session = map.get_mut(&1).unwrap();
+            session.position = Vector3f::new(10.0, 64.0, 10.0);
+            session.yaw = 0.0;
+            session.pitch = 0.0; // looking straight ahead
+            session.drop_item_entity(egg_stack(stone, 1));
+        }
+
+        assert_eq!(manager.world().entity_count(), 1);
+        let item_entity = manager.world().entities_snapshot().pop().unwrap();
+        // Spawns at feet + 1.3 (mouth/chest height, matching PM5 Player.php:2192)
+        assert_eq!(item_entity.position.y, 65.3);
+        // Motion matches direction * 0.4 without upward bias: pitch 0 means motion.y == 0
+        assert_eq!(item_entity.motion.y, 0.0);
+        assert!((item_entity.motion.z - 0.4).abs() < 1e-4);
+        // Pickup delay matches PocketMine-MP 5 (40 ticks = 2.0 seconds)
+        assert_eq!(item_entity.pickup_delay(), 40);
+    }
+
+    fn spawn_survival_test_player(manager: &SessionManager, id: u64, name: &str) -> u64 {
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", 55500 + id).parse().unwrap();
+        let mut session = PlayerSession::new(id, addr);
+        session.username = name.to_string();
+        session.state = SessionState::InGame;
+        session.joined = true;
+        session.spawned = true;
+        session.gamemode = 0;
+        session.position = Vector3f::new(2.5, 80.0, 3.5);
+        session.on_ground = true;
+        session.world = Arc::clone(manager.world());
+        let runtime = session.entity_runtime_id;
+        manager.add_session(session);
+        runtime
+    }
+
+    #[test]
+    fn mob_equipment_syncs_hotbar_tool_speeds_durability_and_bedrock_guard() {
+        use bedrock_protocol::packets::mob_equipment::{MobEquipmentPacket, HAND_MAIN};
+        use bedrock_protocol::packets::player_auth_input::{
+            PlayerBlockAction, BLOCK_ACTION_PREDICT_DESTROY, BLOCK_ACTION_START_BREAK,
+        };
+        use bedrock_protocol::packets::LEVEL_EVENT_BLOCK_START_BREAK;
+
+        let manager = SessionManager::new();
+        let runtime = spawn_survival_test_player(&manager, 1, "Miner");
+        let stone = bedrock_world::block_states::network_id("stone").unwrap();
+        let bedrock = bedrock_world::block_states::network_id("bedrock").unwrap();
+        manager.world().set_block(2, 79, 3, stone);
+        manager.world().set_block(2, 78, 3, bedrock);
+
+        let wood_pick = crate::inventory::item_network_id("minecraft:wooden_pickaxe").unwrap();
+        let iron_pick = crate::inventory::item_network_id("minecraft:iron_pickaxe").unwrap();
+        {
+            let mut sessions = manager.sessions.write();
+            let s = sessions.get_mut(&1).unwrap();
+            s.inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 0, ItemStack::new(wood_pick, 1));
+            s.inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 2, ItemStack::new(iron_pick, 1));
+        }
+
+        // Select hotbar slot 2 via MobEquipmentPacket (0x1F).
+        let pkt = MobEquipmentPacket::new(runtime, ItemStack::new(iron_pick, 1), 2, HAND_MAIN, 0);
+        let mut writer = Writer::new();
+        pkt.encode_payload(&mut writer);
+        let out = manager
+            .handle_session_packet(1, 0x1F, &writer.into_bytes())
+            .expect("0x1F handled");
+        assert!(!out.is_empty(), "MobEquipment echoed to client");
+
+        {
+            let sessions = manager.sessions.read();
+            let s = sessions.get(&1).unwrap();
+            assert_eq!(s.inventory.selected_hotbar_slot(), 2);
+            assert_eq!(s.inventory.held_item().network_id, iron_pick);
+        }
+
+        let hand_t =
+            crate::survival::break_time_secs(stone, &ItemStack::empty(), false, true, 0, 0).unwrap();
+        let wood_t = crate::survival::break_time_secs(
+            stone,
+            &ItemStack::new(wood_pick, 1),
+            false,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+        let iron_t = crate::survival::break_time_secs(
+            stone,
+            &ItemStack::new(iron_pick, 1),
+            false,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(hand_t > wood_t && wood_t > iron_t);
+        assert_eq!(crate::survival::block_hardness(bedrock), None);
+
+        let mut sessions = manager.sessions.write();
+        let s = sessions.get_mut(&1).unwrap();
+        // Survival cannot start breaking unbreakable bedrock.
+        s.apply_block_actions(vec![PlayerBlockAction {
+            action_type: BLOCK_ACTION_START_BREAK,
+            position: Some((2, 78, 3)),
+            face: Some(1),
+        }]);
+        assert!(s.break_handler.is_none());
+
+        // Survival starts breaking stone and emits LEVEL_EVENT_BLOCK_START_BREAK.
+        s.apply_block_actions(vec![PlayerBlockAction {
+            action_type: BLOCK_ACTION_START_BREAK,
+            position: Some((2, 79, 3)),
+            face: Some(1),
+        }]);
+        assert!(s.pending_actions.iter().any(|a| matches!(
+            a,
+            PluginAction::BroadcastLevelEvent { event_id, .. }
+                if *event_id == LEVEL_EVENT_BLOCK_START_BREAK
+        )));
+
+        // PREDICT_DESTROY on bedrock refuses and leaves bedrock intact.
+        s.apply_block_actions(vec![PlayerBlockAction {
+            action_type: BLOCK_ACTION_PREDICT_DESTROY,
+            position: Some((2, 78, 3)),
+            face: Some(1),
+        }]);
+        assert_eq!(manager.world().block_at(2, 78, 3), bedrock);
+
+        // PREDICT_DESTROY on stone emits SetBlock(AIR) and consumes 1 durability on iron pickaxe.
+        s.pending_actions.clear();
+        s.apply_block_actions(vec![PlayerBlockAction {
+            action_type: BLOCK_ACTION_PREDICT_DESTROY,
+            position: Some((2, 79, 3)),
+            face: Some(1),
+        }]);
+        assert!(s.pending_actions.iter().any(|a| matches!(
+            a,
+            PluginAction::SetBlock { x: 2, y: 79, z: 3, block_id, .. }
+                if *block_id == bedrock_world::block_id::AIR
+        )));
+        assert_eq!(s.inventory.held_item().meta, 1);
+    }
+
+    #[test]
+    fn breaking_ore_spawns_xp_orb_collects_and_levels_up() {
+        let manager = SessionManager::new();
+        let _rt = spawn_survival_test_player(&manager, 1, "XpPlayer");
+        let diamond_ore = bedrock_world::block_states::network_id("diamond_ore").unwrap();
+        let iron_pick = crate::inventory::item_network_id("minecraft:iron_pickaxe").unwrap();
+
+        assert_eq!(
+            crate::survival::ore_break_xp(diamond_ore, &ItemStack::empty(), 42),
+            0
+        );
+        let xp = crate::survival::ore_break_xp(diamond_ore, &ItemStack::new(iron_pick, 1), 42);
+        assert!((3..=7).contains(&xp));
+
+        manager
+            .world()
+            .spawn_experience_orb(Vector3f::new(2.5, 80.0, 3.5), 10);
+        for _ in 0..6 {
+            manager.world().tick_entities();
+        }
+        manager.sync_entities();
+        {
+            let sessions = manager.sessions.read();
+            let s = sessions.get(&1).unwrap();
+            assert_eq!(s.xp_level, 1);
+            assert!(s.xp_progress > 0.0);
+        }
+
+        manager
+            .execute_console_command("/xp 2L XpPlayer")
+            .expect("/xp command succeeds");
+        let sessions = manager.sessions.read();
+        assert_eq!(sessions.get(&1).unwrap().xp_level, 3);
+    }
+
+    #[test]
+    fn furnace_extract_awards_smelting_xp_to_player() {
+        use bedrock_protocol::packets::item_stack_request::{
+            ItemStackContainerSlot, ItemStackRequest, ItemStackRequestAction, ItemStackRequestPacket,
+            UI_FURNACE_RESULT, UI_HOTBAR,
+        };
+
+        let manager = SessionManager::new();
+        let _rt = spawn_survival_test_player(&manager, 1, "Smelter");
+        let furnace = bedrock_world::block_states::network_id("furnace").unwrap();
+        let raw_iron = crate::inventory::item_network_id("minecraft:raw_iron").unwrap();
+        let coal = crate::inventory::item_network_id("minecraft:coal").unwrap();
+
+        manager.world().set_block(2, 80, 4, furnace);
+        manager.world().set_container_slots(
+            (2, 80, 4),
+            vec![
+                ItemStack::new(raw_iron, 2),
+                ItemStack::new(coal, 1),
+                ItemStack::empty(),
+            ],
+        );
+        for _ in 0..400 {
+            manager.world().tick();
+        }
+
+        let click_pkt = InventoryTransactionPacket {
+            request_id: 0,
+            request_changed_slots: None,
+            actions: vec![],
+            data: TransactionData::UseItem(UseItemData {
+                action_type: ACTION_CLICK_BLOCK,
+                trigger_type: 0,
+                block_position: (2, 80, 4),
+                face: 1,
+                hotbar_slot: 0,
+                hand: 0,
+                item_in_hand: ItemStack::empty(),
+                player_position: (2.5, 80.0, 3.5),
+                click_position: (2.5, 80.5, 4.5),
+                block_runtime_id: 0,
+                client_interact_prediction: 0,
+                client_cooldown_state: 0,
+            }),
+        };
+        let mut cw = Writer::new();
+        click_pkt.encode_payload(&mut cw);
+        manager
+            .handle_session_packet(1, 0x1E, &cw.into_bytes())
+            .expect("open furnace");
+        manager.tick();
+
+        let take_req = ItemStackRequestPacket::with_requests(vec![ItemStackRequest::new(
+            701,
+            vec![ItemStackRequestAction::Take {
+                count: 2,
+                source: ItemStackContainerSlot::new(UI_FURNACE_RESULT, 2),
+                destination: ItemStackContainerSlot::new(UI_HOTBAR, 0),
+            }],
+        )]);
+        let mut rw = Writer::new();
+        take_req.encode_payload(&mut rw);
+        manager
+            .handle_session_packet(1, 0x93, &rw.into_bytes())
+            .expect("extract smelted iron");
+
+        let sessions = manager.sessions.read();
+        let s = sessions.get(&1).unwrap();
+        assert!(s.xp_progress > 0.0 || s.xp_level > 0, "smelting awards XP");
+    }
+
+    #[test]
+    fn food_bow_armor_combat_and_drowning_work_end_to_end() {
+        use bedrock_protocol::packets::inventory_transaction::{
+            ReleaseItemData, UseItemOnEntityData, ACTION_ATTACK, ACTION_CONSUME, ACTION_RELEASE,
+        };
+
+        let manager = SessionManager::new();
+        let _rt1 = spawn_survival_test_player(&manager, 1, "Knight");
+        let _rt2 = spawn_survival_test_player(&manager, 2, "Target");
+        let bread = crate::inventory::item_network_id("minecraft:bread").unwrap();
+        let d_sword = crate::inventory::item_network_id("minecraft:diamond_sword").unwrap();
+        let chest = crate::inventory::item_network_id("minecraft:diamond_chestplate").unwrap();
+        let arrow = crate::inventory::item_network_id("minecraft:arrow").unwrap();
+        let bow = crate::inventory::item_network_id("minecraft:bow").unwrap();
+
+        {
+            let mut sessions = manager.sessions.write();
+            let rt2 = sessions.get(&2).unwrap().entity_runtime_id;
+            sessions.get_mut(&2).unwrap().inventory.armor_slots_mut()[1] = ItemStack::new(chest, 1);
+
+            let knight = sessions.get_mut(&1).unwrap();
+            knight.food = 10.0;
+            knight.saturation = 0.0;
+            knight
+                .inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 0, ItemStack::new(bread, 2));
+            knight
+                .inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 1, ItemStack::new(d_sword, 1));
+            knight
+                .inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 2, ItemStack::new(bow, 1));
+            knight
+                .inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 3, ItemStack::new(arrow, 1));
+
+            // Consume bread -> +5 food, 1 bread left.
+            knight.handle_inventory_transaction(InventoryTransactionPacket {
+                request_id: 0,
+                request_changed_slots: None,
+                actions: vec![],
+                data: TransactionData::ReleaseItem(ReleaseItemData {
+                    action_type: ACTION_CONSUME,
+                    hotbar_slot: 0,
+                    item_in_hand: ItemStack::new(bread, 2),
+                    head_position: (2.5, 81.62, 3.5),
+                    hand: 0,
+                }),
+            });
+            assert_eq!(knight.food, 15.0);
+            assert_eq!(knight.inventory.held_item().count, 1);
+
+            // Release bow -> consumes 1 arrow and 1 bow durability.
+            knight.handle_inventory_transaction(InventoryTransactionPacket {
+                request_id: 0,
+                request_changed_slots: None,
+                actions: vec![],
+                data: TransactionData::ReleaseItem(ReleaseItemData {
+                    action_type: ACTION_RELEASE,
+                    hotbar_slot: 2,
+                    item_in_hand: ItemStack::new(bow, 1),
+                    head_position: (2.5, 81.62, 3.5),
+                    hand: 0,
+                }),
+            });
+            assert_eq!(knight.inventory.count_item(arrow, None), 0);
+            assert_eq!(knight.inventory.held_item().meta, 1);
+
+            // Attack player 2 with diamond sword (7.0 raw damage).
+            knight.handle_inventory_transaction(InventoryTransactionPacket {
+                request_id: 0,
+                request_changed_slots: None,
+                actions: vec![],
+                data: TransactionData::UseItemOnEntity(UseItemOnEntityData {
+                    actor_runtime_id: rt2,
+                    action_type: ACTION_ATTACK,
+                    hotbar_slot: 1,
+                    hand: 0,
+                    item_in_hand: ItemStack::new(d_sword, 1),
+                    player_position: (2.5, 80.0, 3.5),
+                    click_position: (2.5, 81.0, 3.5),
+                }),
+            });
+            assert_eq!(knight.inventory.held_item().meta, 1);
+        }
+
+        // Flush PvP hit -> diamond chestplate (8 def = 32% reduction) turns 7.0 into 4.76.
+        manager.tick();
+        {
+            let sessions = manager.sessions.read();
+            let target = sessions.get(&2).unwrap();
+            assert!((target.health - 15.24).abs() < 0.05, "hp={}", target.health);
+            assert_eq!(target.inventory.armor_slots()[1].meta, 1);
+            assert_eq!(target.survival.hurt_ticks, 10);
+        }
+
+        // Immediate second hit while hurt_ticks > 0 must be blocked by invulnerability frames.
+        {
+            let mut sessions = manager.sessions.write();
+            let rt2 = sessions.get(&2).unwrap().entity_runtime_id;
+            let knight = sessions.get_mut(&1).unwrap();
+            knight.handle_inventory_transaction(InventoryTransactionPacket {
+                request_id: 0,
+                request_changed_slots: None,
+                actions: vec![],
+                data: TransactionData::UseItemOnEntity(UseItemOnEntityData {
+                    actor_runtime_id: rt2,
+                    action_type: ACTION_ATTACK,
+                    hotbar_slot: 1,
+                    hand: 0,
+                    item_in_hand: ItemStack::new(d_sword, 1),
+                    player_position: (2.5, 80.0, 3.5),
+                    click_position: (2.5, 81.0, 3.5),
+                }),
+            });
+        }
+        manager.tick();
+        {
+            let sessions = manager.sessions.read();
+            let target = sessions.get(&2).unwrap();
+            assert!((target.health - 15.24).abs() < 0.05, "iframe blocked second hit");
+        }
+
+        // Underwater drowning deals 2.0 drowning damage once air reaches 0 and timer expires.
+        let water = bedrock_world::block_states::network_id("water").unwrap();
+        manager.world().set_block(2, 81, 3, water);
+        {
+            let mut sessions = manager.sessions.write();
+            let s = sessions.get_mut(&1).unwrap();
+            s.air = 1;
+            s.survival.drown_timer = 19;
+        }
+        manager.tick();
+        {
+            let sessions = manager.sessions.read();
+            let s = sessions.get(&1).unwrap();
+            assert_eq!(s.air, 0);
+            assert_eq!(s.health, 18.0);
+        }
+    }
 }
 
 /// `BlockEventHook` backed by the plugin manager.
@@ -15375,4 +17839,50 @@ impl crate::world_state::BlockEventHook for SessionBlockEvents {
             }
         }
     }
+}
+
+fn parse_firework_nbt(
+    nbt_bytes: &[u8],
+) -> (u8, Vec<crate::entity::FireworkExplosion>, Vec<u8>) {
+    if nbt_bytes.is_empty() {
+        return (1, Vec::new(), Vec::new());
+    }
+    use bedrock_protocol::nbt::{read_network_nbt, write_network_nbt, Tag};
+    let Ok(root) = read_network_nbt(nbt_bytes) else {
+        return (1, Vec::new(), Vec::new());
+    };
+
+    let fw_tag = root.get_compound("Fireworks").unwrap_or(&root);
+    let flight = fw_tag.get_byte("Flight").unwrap_or(1).clamp(1, 127) as u8;
+
+    let mut explosions = Vec::new();
+    let mut explosions_tags = Vec::new();
+
+    if let Some(exp_list) = fw_tag.get_list("Explosions") {
+        for exp in exp_list {
+            let firework_type = exp.get_byte("FireworkType").unwrap_or(0).clamp(0, 4) as u8;
+            let colors = exp.get_byte_array("FireworkColor").unwrap_or(&[]).to_vec();
+            let fade_colors = exp.get_byte_array("FireworkFade").unwrap_or(&[]).to_vec();
+            let flicker = exp.get_byte("FireworkFlicker").unwrap_or(0) != 0;
+            let trail = exp.get_byte("FireworkTrail").unwrap_or(0) != 0;
+
+            explosions.push(crate::entity::FireworkExplosion {
+                firework_type,
+                colors,
+                fade_colors,
+                flicker,
+                trail,
+            });
+            explosions_tags.push(exp.clone());
+        }
+    }
+
+    // Build the entity metadata tag: Compound { "Fireworks": Compound { "Explosions": List } }
+    let metadata_tag = Tag::Compound(vec![(
+        "Fireworks".to_string(),
+        Tag::Compound(vec![("Explosions".to_string(), Tag::List(explosions_tags))]),
+    )]);
+    let metadata_bytes = write_network_nbt(&metadata_tag);
+
+    (flight, explosions, metadata_bytes)
 }

@@ -38,10 +38,10 @@ impl UnderwaterPopulator {
         random: &mut Random,
         biome_id: u8,
     ) {
-        if has_kelp(biome_id) && random.next_float() < 1.0 / 18.0 {
+        if has_kelp(biome_id) && random.next_float() < 0.35 {
             self.kelp_patch(world, chunk_x, chunk_z, random);
         }
-        if biome_id == biome::WARM_OCEAN && random.next_float() < 1.0 / 8.0 {
+        if biome_id == biome::WARM_OCEAN && random.next_float() < 0.25 {
             self.sea_pickles(world, chunk_x, chunk_z, random);
         }
 
@@ -182,7 +182,7 @@ fn water_column<M: ChunkManager>(world: &M, x: i32, z: i32) -> Option<(i32, i32)
         return None;
     }
     let mut y = top;
-    while y > 0 {
+    while y > -64 {
         let block = world.get_block_at(x, y, z);
         // Plants are not the floor: kelp above a seagrass patch would otherwise
         // read as the bed and block every later placement on that column.

@@ -58,6 +58,32 @@ impl Chunk {
         if let Some(sc_idx) = Self::subchunk_index(y) {
             let by = (y & 15) as usize;
             self.subchunks[sc_idx].set_block(x, by, z, 0, id);
+            if block_id::is_water_plant(id) {
+                // In Bedrock edition, underwater plants (seagrass, kelp, sea pickle)
+                // must be waterlogged: Layer 0 holds the plant, Layer 1 holds WATER.
+                // Without Layer 1, Bedrock treats the block as air, creating visible air pockets.
+                self.subchunks[sc_idx].set_block(x, by, z, 1, block_id::WATER);
+            } else if self.subchunks[sc_idx].layers.len() > 1 {
+                self.subchunks[sc_idx].set_block(x, by, z, 1, block_id::AIR);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_block_layer(&mut self, x: usize, y: i32, z: usize, layer: usize, id: u32) {
+        if let Some(sc_idx) = Self::subchunk_index(y) {
+            let by = (y & 15) as usize;
+            self.subchunks[sc_idx].set_block(x, by, z, layer, id);
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_block_layer(&self, x: usize, y: i32, z: usize, layer: usize) -> u32 {
+        if let Some(sc_idx) = Self::subchunk_index(y) {
+            let by = (y & 15) as usize;
+            self.subchunks[sc_idx].get_block(x, by, z, layer)
+        } else {
+            block_id::AIR
         }
     }
 
@@ -99,6 +125,55 @@ impl Chunk {
             }
         }
         None
+    }
+
+    /// Serializes a 4x4x4 (64-entry) subchunk biome palette into Bedrock network format.
+    pub fn write_biome_palette(writer: &mut Writer, biomes: &[u8; 64]) {
+        let mut palette: Vec<u8> = Vec::with_capacity(4);
+        for &b in biomes {
+            if !palette.contains(&b) {
+                palette.push(b);
+            }
+        }
+
+        if palette.len() <= 1 {
+            // bits_per_block = 0, is_runtime = 1 -> header = 1
+            writer.write_byte(1);
+            let id = palette.first().copied().unwrap_or(1);
+            writer.write_var_i32(id as i32);
+            return;
+        }
+
+        let bpb: usize = match palette.len() {
+            2 => 1,
+            3..=4 => 2,
+            5..=8 => 3,
+            9..=16 => 4,
+            17..=32 => 5,
+            _ => 6,
+        };
+
+        let entries_per_word = 32 / bpb;
+        let word_count = (64 + entries_per_word - 1) / entries_per_word;
+        let mut words = vec![0u32; word_count];
+        let mask = (1u32 << bpb) - 1;
+
+        for (i, &b) in biomes.iter().enumerate() {
+            let p_idx = palette.iter().position(|&p| p == b).unwrap_or(0) as u32;
+            let word_idx = i / entries_per_word;
+            let bit_offset = (i % entries_per_word) * bpb;
+            words[word_idx] |= (p_idx & mask) << bit_offset;
+        }
+
+        // Header: (bpb << 1) | 1
+        writer.write_byte(((bpb as u8) << 1) | 1);
+        for word in words {
+            writer.write_u32_le(word);
+        }
+        writer.write_var_i32(palette.len() as i32);
+        for &id in &palette {
+            writer.write_var_i32(id as i32);
+        }
     }
 
     /// Serializes chunk into Bedrock network format payload:
@@ -144,9 +219,18 @@ impl Chunk {
         }
 
         // 24 Overworld Biome Palettes
+        let mut sc_biomes = [dominant_biome_id; 64];
+        for qx in 0..4 {
+            for qz in 0..4 {
+                let col_biome = self.biomes[(qx * 4 + 2) * 16 + (qz * 4 + 2)];
+                for qy in 0..4 {
+                    let idx = (qx << 4) | (qz << 2) | qy;
+                    sc_biomes[idx] = col_biome;
+                }
+            }
+        }
         for _ in 0..24 {
-            writer.write_byte(1); // (0 << 1) | 1 (bpb=0, runtime=1)
-            writer.write_var_i32(dominant_biome_id as i32);
+            Self::write_biome_palette(&mut writer, &sc_biomes);
         }
 
         // Border blocks: 0

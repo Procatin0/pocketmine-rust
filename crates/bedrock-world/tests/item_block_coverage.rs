@@ -13,7 +13,7 @@ use bedrock_world::java_chunk::ModernChunk;
 #[test]
 fn every_java_block_item_resolves_to_a_bedrock_block() {
     let mut unresolved = Vec::new();
-    for protocol in [769, 775] {
+    for protocol in [769, 775, 777] {
         for id in 1..4000 {
             let Some(name) = block_states::java_item_block_name(protocol, id) else {
                 continue;

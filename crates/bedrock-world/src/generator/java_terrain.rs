@@ -763,9 +763,5 @@ mod tests {
     fn sea_levels_differ_from_bedrock() {
         assert_eq!(JAVA_SEA_LEVEL, 63);
         assert_eq!(BEDROCK_NORMAL_SEA_LEVEL, 62);
-        assert_eq!(
-            crate::generator::normal::NormalGenerator::SEA_LEVEL,
-            BEDROCK_NORMAL_SEA_LEVEL
-        );
     }
 }

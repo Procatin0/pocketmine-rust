@@ -196,6 +196,29 @@ pub fn state_id_at(index: usize) -> Option<u32> {
     table().id_at_index.get(index).copied()
 }
 
+/// Alias for [`state_index`]: canonical palette index for a network block id.
+pub fn canonical_index(network_id: u32) -> Option<usize> {
+    state_index(network_id)
+}
+
+/// Alias for [`state_id_at`]: network block id at a canonical palette index.
+pub fn network_id_at_index(index: usize) -> Option<u32> {
+    state_id_at(index)
+}
+
+/// Canonical network block id for a block name (`"oak_stairs"` or
+/// `"minecraft:oak_stairs"`) and property list, matching exact `state_key`
+/// order/types first and falling back to [`network_id`] if the exact property
+/// combination does not exist in the current canonical palette.
+pub fn network_id_with_properties(name: &str, props: &[(String, Value)]) -> Option<u32> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    let table = table();
+    if let Some(&id) = table.by_state.get(&state_key(bare, props)) {
+        return Some(id);
+    }
+    table.by_name.get(bare).copied()
+}
+
 fn build() -> BlockStateTable {
     let states = parse_canonical_states(CANONICAL_STATES);
     let mut by_hash = HashMap::with_capacity(states.len());
@@ -275,6 +298,7 @@ fn java_connections_json(protocol: i32) -> Option<&'static str> {
         773 => Some(include_str!("../../../data/java/connections/773.json")),
         774 => Some(include_str!("../../../data/java/connections/774.json")),
         775 => Some(include_str!("../../../data/java/connections/775.json")),
+        777 => Some(include_str!("../../../data/java/connections/777.json")),
         _ => None,
     }
 }
@@ -283,13 +307,14 @@ fn java_connections_json(protocol: i32) -> Option<&'static str> {
 /// once. `OnceLock::get_or_init` keeps the hot path lock-free after the first
 /// chunk conversion of a protocol.
 fn connection_table(protocol: i32) -> Option<&'static HashMap<String, Vec<i32>>> {
-    static TABLES: [OnceLock<HashMap<String, Vec<i32>>>; 5] = [const { OnceLock::new() }; 5];
+    static TABLES: [OnceLock<HashMap<String, Vec<i32>>>; 6] = [const { OnceLock::new() }; 6];
     let slot = match protocol {
         769 => 0,
         770 => 1,
         773 => 2,
         774 => 3,
         775 => 4,
+        777 => 5,
         _ => return None,
     };
     Some(TABLES[slot].get_or_init(|| {
@@ -561,6 +586,11 @@ pub enum ContainerKind {
 }
 
 impl ContainerKind {
+    /// Classifies a bare block name (`"furnace"`, `"chest"`, ...) into its container kind.
+    pub fn from_block_name(name: &str) -> Option<Self> {
+        container_of(name)
+    }
+
     /// Stable snake_case name (`"crafting_table"`, `"brewing_stand"`, ...),
     /// used for logs and for the session container bookkeeping.
     pub fn name(self) -> &'static str {
@@ -882,25 +912,58 @@ pub fn has_collision(name: &str) -> bool {
         .any(|suffix| name == *suffix || name.ends_with(suffix))
 }
 
-/// `opacity` of a block from `data/block_properties_table.json`.
-fn opacity(name: &str) -> Option<f64> {
-    static TABLE: OnceLock<HashMap<String, f64>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
+#[derive(Debug, Clone, Copy)]
+struct BlockPropEntry {
+    opacity: Option<f64>,
+    hardness: Option<f32>,
+    blast_resistance: Option<f32>,
+}
+
+fn block_props_table() -> &'static HashMap<String, BlockPropEntry> {
+    static TABLE: OnceLock<HashMap<String, BlockPropEntry>> = OnceLock::new();
+    TABLE.get_or_init(|| {
         let json: serde_json::Value =
             serde_json::from_str(include_str!("../../../data/block_properties_table.json"))
                 .unwrap_or(serde_json::Value::Null);
         json.as_object()
             .map(|map| {
                 map.iter()
-                    .filter_map(|(key, value)| {
-                        let key = key.strip_prefix("minecraft:").unwrap_or(key);
-                        value.get("opacity")?.as_f64().map(|opacity| (key.to_string(), opacity))
+                    .map(|(key, value)| {
+                        let key = key.strip_prefix("minecraft:").unwrap_or(key).to_string();
+                        let entry = BlockPropEntry {
+                            opacity: value.get("opacity").and_then(|v| v.as_f64()),
+                            hardness: value
+                                .get("hardness")
+                                .and_then(|v| v.as_f64())
+                                .map(|v| v as f32),
+                            blast_resistance: value
+                                .get("blastResistance")
+                                .and_then(|v| v.as_f64())
+                                .map(|v| v as f32),
+                        };
+                        (key, entry)
                     })
                     .collect()
             })
             .unwrap_or_default()
-    });
-    table.get(name).copied()
+    })
+}
+
+/// `opacity` of a block from `data/block_properties_table.json`.
+fn opacity(name: &str) -> Option<f64> {
+    block_props_table().get(name).and_then(|entry| entry.opacity)
+}
+
+/// `hardness` of a block from `data/block_properties_table.json` (`-1.0` = unbreakable).
+pub fn hardness(name: &str) -> Option<f32> {
+    block_props_table().get(name).and_then(|entry| entry.hardness)
+}
+
+/// `blastResistance` of a block from `data/block_properties_table.json`.
+pub fn blast_resistance(name: &str) -> Option<f32> {
+    block_props_table()
+        .get(name)
+        .and_then(|entry| entry.blast_resistance)
 }
 
 /// Stable key for `by_state`: block name plus every property, sorted and
@@ -942,6 +1005,7 @@ fn java_blocks_json(protocol: i32) -> Option<&'static str> {
         773 => Some(include_str!("../../../data/java/blocks/773.json")),
         774 => Some(include_str!("../../../data/java/blocks/774.json")),
         775 => Some(include_str!("../../../data/java/blocks/775.json")),
+        777 => Some(include_str!("../../../data/java/blocks/777.json")),
         _ => None,
     }
 }
@@ -953,6 +1017,7 @@ fn java_items_json(protocol: i32) -> Option<&'static str> {
         773 => Some(include_str!("../../../data/java/items/773.json")),
         774 => Some(include_str!("../../../data/java/items/774.json")),
         775 => Some(include_str!("../../../data/java/items/775.json")),
+        777 => Some(include_str!("../../../data/java/items/777.json")),
         _ => None,
     }
 }
@@ -965,6 +1030,7 @@ fn protocol_slot(protocol: i32) -> Option<usize> {
         773 => Some(2),
         774 => Some(3),
         775 => Some(4),
+        777 => Some(5),
         _ => None,
     }
 }
@@ -973,7 +1039,7 @@ fn protocol_slot(protocol: i32) -> Option<usize> {
 /// chunk serializer resolves one Java state per block, so a mutex here showed
 /// up as a measurable cost (~400 ns/block in a debug build).
 fn java_blocks_table(protocol: i32) -> Option<&'static HashMap<String, i32>> {
-    static TABLES: [OnceLock<HashMap<String, i32>>; 5] = [const { OnceLock::new() }; 5];
+    static TABLES: [OnceLock<HashMap<String, i32>>; 6] = [const { OnceLock::new() }; 6];
     let slot = protocol_slot(protocol)?;
     Some(TABLES[slot].get_or_init(|| {
         java_blocks_json(protocol)
@@ -985,7 +1051,7 @@ fn java_blocks_table(protocol: i32) -> Option<&'static HashMap<String, i32>> {
 /// Per-protocol item id -> item name table, parsed once (see
 /// [`java_blocks_table`]).
 fn java_items_table(protocol: i32) -> Option<&'static HashMap<String, String>> {
-    static TABLES: [OnceLock<HashMap<String, String>>; 5] = [const { OnceLock::new() }; 5];
+    static TABLES: [OnceLock<HashMap<String, String>>; 6] = [const { OnceLock::new() }; 6];
     let slot = protocol_slot(protocol)?;
     Some(TABLES[slot].get_or_init(|| {
         java_items_json(protocol)
@@ -1003,10 +1069,80 @@ pub fn java_block_state(protocol: i32, name: &str) -> Option<i32> {
 
 /// Block name carried by a Java item id for a protocol, or `None` for
 /// unknown ids and items that are not blocks.
+/// Canonical name (`"diamond_pickaxe"`, `"stone"`, ...) of a Java item id for `protocol`.
+pub fn java_item_name(protocol: i32, item_id: i32) -> Option<String> {
+    java_items_table(protocol)?
+        .get(&item_id.to_string())
+        .cloned()
+}
+
+fn java_items_reverse_table(protocol: i32) -> Option<&'static HashMap<String, i32>> {
+    static TABLES: [OnceLock<HashMap<String, i32>>; 6] = [const { OnceLock::new() }; 6];
+    let slot = protocol_slot(protocol)?;
+    Some(TABLES[slot].get_or_init(|| {
+        let mut out = HashMap::new();
+        if let Some(forward) = java_items_table(protocol) {
+            for (id_str, name) in forward {
+                if let Ok(id) = id_str.parse::<i32>() {
+                    out.insert(name.clone(), id);
+                }
+            }
+        }
+        out
+    }))
+}
+
+/// Numeric Java item id of canonical item `name` (with or without `minecraft:`) for `protocol`.
+pub fn java_item_id(protocol: i32, name: &str) -> Option<i32> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    let table = java_items_reverse_table(protocol)?;
+    if let Some(id) = table.get(bare).copied() {
+        return Some(id);
+    }
+    let alias = match bare {
+        "wooden_door" => "oak_door",
+        "lit_furnace" => "furnace",
+        "lit_blast_furnace" => "blast_furnace",
+        "lit_smoker" => "smoker",
+        "grass" => "grass_block",
+        "tallgrass" => "short_grass",
+        "workbench" => "crafting_table",
+        "brick_block" => "bricks",
+        "netherbrick" => "nether_bricks",
+        "nether_brick" => "nether_bricks",
+        "web" => "cobweb",
+        "fish" => "cod",
+        "cooked_fish" => "cooked_cod",
+        "melon" => "melon_slice",
+        "melon_block" => "melon",
+        "reeds" => "sugar_cane",
+        "dye" => "ink_sac",
+        "planks" => "oak_planks",
+        "log" => "oak_log",
+        "wool" => "white_wool",
+        "bed" => "red_bed",
+        "standing_banner" => "white_banner",
+        "deadbush" => "dead_bush",
+        "waterlily" => "lily_pad",
+        "hardened_clay" => "terracotta",
+        "grass_path" => "dirt_path",
+        "magma" => "magma_block",
+        "slime" => "slime_block",
+        "noteblock" => "note_block",
+        "golden_rail" => "powered_rail",
+        "mob_spawner" => "spawner",
+        "normal_stone_slab" => "stone_slab",
+        "undyed_shulker_box" => "shulker_box",
+        "end_bricks" => "end_stone_bricks",
+        "quartz_ore" => "nether_quartz_ore",
+        _ => return None,
+    };
+    table.get(alias).copied()
+}
+
 pub fn java_item_block_name(protocol: i32, item_id: i32) -> Option<String> {
-    let table = java_items_table(protocol)?;
-    let name = table.get(&item_id.to_string())?;
-    java_block_state(protocol, name).map(|_| name.clone())
+    let name = java_item_name(protocol, item_id)?;
+    java_block_state(protocol, &name).map(|_| name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,7 +1576,7 @@ mod tests {
     /// a disconnected state is exactly `defaultState` for every entry.
     #[test]
     fn generated_connection_tables_match_the_block_defaults() {
-        for protocol in [769, 770, 773, 774, 775] {
+        for protocol in [769, 770, 773, 774, 775, 777] {
             let table = connection_table(protocol).expect("bundled table");
             assert!(!table.is_empty(), "protocol {protocol}");
             for (name, ids) in table {
@@ -1610,5 +1746,59 @@ mod tests {
                 Some(facing)
             );
         }
+    }
+
+    #[test]
+    fn java_item_id_resolves_canonical_and_bedrock_aliases() {
+        for protocol in [769, 774, 775, 777] {
+            let sword = java_item_id(protocol, "minecraft:diamond_sword")
+                .expect("diamond_sword has a java item id");
+            assert_eq!(
+                java_item_name(protocol, sword).as_deref(),
+                Some("diamond_sword")
+            );
+            assert_eq!(
+                java_item_id(protocol, "lit_furnace"),
+                java_item_id(protocol, "furnace")
+            );
+            assert_eq!(
+                java_item_id(protocol, "wooden_door"),
+                java_item_id(protocol, "oak_door")
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_helpers_roundtrip_properties_and_indices() {
+        let stairs = network_id("oak_stairs").expect("oak_stairs");
+        let rotated = with_property(stairs, "weirdo_direction", "2").expect("facing");
+        let flipped = with_property(rotated, "upside_down_bit", "true").expect("upside down");
+        let props = state_properties(flipped).expect("stairs properties");
+        assert_eq!(network_id_with_properties("oak_stairs", props), Some(flipped));
+        assert_eq!(
+            network_id_with_properties("minecraft:oak_stairs", props),
+            Some(flipped)
+        );
+        // Reversed property order still hits the same state_key.
+        let mut reversed = props.to_vec();
+        reversed.reverse();
+        assert_eq!(
+            network_id_with_properties("oak_stairs", &reversed),
+            Some(flipped)
+        );
+        // Unknown property values fall back to the block default instead of air.
+        assert_eq!(
+            network_id_with_properties(
+                "oak_stairs",
+                &[("legacy_prop".to_string(), Value::Int(99))],
+            ),
+            Some(stairs)
+        );
+        assert_eq!(network_id_with_properties("not_a_block", &[]), None);
+
+        let idx = canonical_index(flipped).expect("canonical index");
+        assert_eq!(network_id_at_index(idx), Some(flipped));
+        assert_eq!(canonical_index(0xDEAD_BEEF), None);
+        assert_eq!(network_id_at_index(usize::MAX), None);
     }
 }

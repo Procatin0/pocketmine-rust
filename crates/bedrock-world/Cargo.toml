@@ -5,7 +5,10 @@ edition = "2021"
 
 [dependencies]
 bedrock-protocol = { path = "../bedrock-protocol" }
+horizon-core = { path = "../../vendor/horizon/crates/horizon-core" }
+horizon-world = { path = "../../vendor/horizon/crates/horizon-world" }
 bytes = { workspace = true }
+flate2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

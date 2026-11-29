@@ -12,7 +12,7 @@ Rust port of the Java Edition TCP listener:
 | `JavaClient` (one TCP connection, state machine, `poll`/`tick`) | [`session::JavaSession`] (socket-free: `poll_bytes` in, `take_out` out) |
 | `PlayerSession` (Bedrock session in `server-core`) | `JavaSession` mirrors its fields (identity, position, gamemode, `sent_chunks`, viewers/seen entities, tick counters, pending output) |
 | `Protocol.php` primitives | [`wire`] (VarInt/VarLong, strings, packed position, `lpVec3`, yaw conversion, frames, offline UUID, minimal NBT text) |
-| `ModernProfile.php` packet-id table | [`profile`] (769/770/773/774/775 ids, `player_entity_type`, `spawn_velocity_is_lp_vec3`, brand) |
+| `ModernProfile.php` packet-id table | [`profile`] (769/770/773/774/775/777 ids, `player_entity_type`, `spawn_velocity_is_lp_vec3`, brand) |
 | `Bridge::hostCall(...)` (`player.register`, `player.load`, `player.get`, `player.update_position`, `player.take_messages`, `world.get_chunk`, `server.get_players_full`, `world.take_block_changes`, ...) | [`hooks::ServerHooks`] trait — production impl in `server-core` delegates to `SessionManager` / `PlayerRegistry` / `WorldState` |
 | `sync_virtuals_locked` / `broadcast_add_player` (Bedrock viewers see virtuals) | mirrored in reverse: [`server::entity_targets_for`] + `JavaSession::sync_entities` (Java observers see Bedrock + virtual snapshots, chunk-gated, Bedrock snapshot wins on name collision) |
 | non-player entities (`FallingBlock`, mobs/animals, items, projectiles, TNT, XP orbs) | [`ServerHooks::actor_snapshots`] -> [`server::actor_targets_for`] -> [`JavaSession::sync_actors`]: `spawn_entity` / move / `entity_destroy` per Bedrock runtime id, Java entity ids from [`ServerHooks::actor_entity_id`] (2_000_000+); `spawn_entity.type` resolved per protocol by [`entity_ids::entity_type_id`], falling blocks carry their Java block state in the spawn `data` field |
@@ -48,7 +48,7 @@ Rust port of the Java Edition TCP listener:
   broadcast, `/spawn`, block dig/place, `/tp` (+64), duplicate name,
   wrong protocol, disconnect.
 - `tests/modern_test.rs` — port of `modern_test.php`, listener scope:
-  status/login/configuration/join_game/chunks for 769-775,
+  status/login/configuration/join_game/chunks for 769-777,
   `player_info_update` `0x04`, `spawn_entity` `lpVec3`,
   `entity_metadata` Optional, `update_time` per version. Chunk
   *contents* are intentionally not asserted (ModernChunk agent).
@@ -57,4 +57,4 @@ Run: `cargo test -p java-bridge`
 
 ## Prioridad de versiones
 
-La implementación de Java Edition se encuentra **priorizada para la versión 26.1 (protocolo 775)** como versión objetivo principal. Una vez consolidada la compatibilidad completa con 26.1, se irá extendiendo y optimizando el soporte hacia las versiones más antiguas (774, 773, 770, 769 y 340).
+La implementación de Java Edition se encuentra **priorizada para la versión 26.3 (protocolo 777)** como versión objetivo principal. Una vez consolidada la compatibilidad completa con 26.3, se irá extendiendo y optimizando el soporte hacia las versiones más antiguas (775, 774, 773, 770, 769 y 340).

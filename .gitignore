@@ -41,3 +41,18 @@ banned-ips.yml
 
 # Cargo output generated from a docs/ working directory
 docs/pendientes-axolotl/target/
+
+# Vanilla worldgen data (extracted locally from official server.jar, never committed)
+crates/bedrock-world/data/*
+!crates/bedrock-world/data/README.md
+.vanilla_data/
+.vanilla_cache/
+
+
+# Local reference checkouts and scratch artefacts
+/vendor/
+/logs/
+__pycache__/
+*.bak
+world.json.bak*
+

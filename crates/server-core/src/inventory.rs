@@ -21,6 +21,7 @@ pub const WINDOW_ID_CURSOR: u32 = 124;
 /// Dynamic crafting windows (ItemStackRequest container ids).
 pub const WINDOW_ID_CRAFT_SMALL: u32 = 125;
 pub const WINDOW_ID_CRAFT_BIG: u32 = 126;
+pub const WINDOW_ID_ANVIL: u32 = 127;
 /// Result slot indices inside the crafting windows (grid + result).
 pub const CRAFT_SMALL_RESULT: usize = 4;
 pub const CRAFT_BIG_RESULT: usize = 9;
@@ -45,6 +46,8 @@ pub struct PlayerInventory {
     craft_small: Vec<ItemStack>,
     /// 3x3 crafting-table grid (9 inputs + result at index 9).
     craft_big: Vec<ItemStack>,
+    /// Anvil slots (input at 0, material at 1).
+    anvil: Vec<ItemStack>,
     selected_hotbar_slot: u8,
     /// Block container currently open (`Player::currentWindow`): chest,
     /// dispenser, hopper, brewing stand, furnace, ... Its window id resolves
@@ -79,6 +82,7 @@ impl PlayerInventory {
             cursor: vec![ItemStack::empty(); UI_SIZE],
             craft_small: vec![ItemStack::empty(); CRAFT_SMALL_RESULT + 1],
             craft_big: vec![ItemStack::empty(); CRAFT_BIG_RESULT + 1],
+            anvil: vec![ItemStack::empty(); 2],
             selected_hotbar_slot: 0,
             block_container: None,
         }
@@ -318,6 +322,7 @@ impl PlayerInventory {
             WINDOW_ID_ARMOR => Some(&self.armor),
             WINDOW_ID_OFFHAND => Some(&self.offhand),
             WINDOW_ID_CURSOR => Some(&self.cursor),
+            WINDOW_ID_ANVIL => Some(&self.anvil),
             _ => self
                 .block_container
                 .as_ref()
@@ -332,12 +337,24 @@ impl PlayerInventory {
             WINDOW_ID_ARMOR => Some(&mut self.armor),
             WINDOW_ID_OFFHAND => Some(&mut self.offhand),
             WINDOW_ID_CURSOR => Some(&mut self.cursor),
+            WINDOW_ID_ANVIL => Some(&mut self.anvil),
             _ => self
                 .block_container
                 .as_mut()
                 .filter(|container| container.window_id as u32 == window_id)
                 .map(|container| &mut container.slots),
         }
+    }
+
+    /// Removes and returns any items left inside the two anvil input/material slots.
+    pub fn take_anvil_drops(&mut self) -> Vec<ItemStack> {
+        let mut drops = Vec::new();
+        for slot in &mut self.anvil {
+            if !slot.is_empty() {
+                drops.push(std::mem::replace(slot, ItemStack::empty()));
+            }
+        }
+        drops
     }
 
     pub fn window_slot(&self, window_id: u32, slot: u32) -> Option<&ItemStack> {
@@ -523,6 +540,10 @@ impl PlayerInventory {
         &self.armor
     }
 
+    pub fn armor_slots_mut(&mut self) -> &mut [ItemStack] {
+        &mut self.armor
+    }
+
     /// Offhand slot (window 119).
     pub fn offhand(&self) -> ItemStack {
         self.offhand_item()
@@ -632,8 +653,75 @@ fn same_item(a: &ItemStack, b: &ItemStack) -> bool {
 /// Stack size limit for an item; block-like items stack to 64 and the few
 /// single-stack items this server can hand out are listed explicitly.
 pub fn max_stack_size(network_id: i16) -> u16 {
+    if let Some(raw) = item_canonical_name(network_id) {
+        let name = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        if name == "shears"
+            || name == "flint_and_steel"
+            || name == "fishing_rod"
+            || name == "bow"
+            || name == "crossbow"
+            || name == "trident"
+            || name == "shield"
+            || name == "carrot_on_a_stick"
+            || name == "warped_fungus_on_a_stick"
+            || name == "elytra"
+            || name == "turtle_helmet"
+            || name == "totem_of_undying"
+            || name == "saddle"
+            || name == "cake"
+            || name == "writable_book"
+            || name == "enchanted_book"
+            || name == "potion"
+            || name == "splash_potion"
+            || name == "lingering_potion"
+            || name == "milk_bucket"
+            || name == "water_bucket"
+            || name == "lava_bucket"
+            || name == "powder_snow_bucket"
+            || name == "cod_bucket"
+            || name == "salmon_bucket"
+            || name == "pufferfish_bucket"
+            || name == "tropical_fish_bucket"
+            || name == "axolotl_bucket"
+            || name == "tadpole_bucket"
+            || name.ends_with("_sword")
+            || name.ends_with("_pickaxe")
+            || name.ends_with("_axe")
+            || name.ends_with("_shovel")
+            || name.ends_with("_hoe")
+            || name.ends_with("_helmet")
+            || name.ends_with("_chestplate")
+            || name.ends_with("_leggings")
+            || name.ends_with("_boots")
+            || name.ends_with("_stew")
+            || name == "beetroot_soup"
+            || name.ends_with("_boat")
+            || name.ends_with("_chest_boat")
+            || name.ends_with("minecart")
+            || name.starts_with("music_disc_")
+            || name.ends_with("shulker_box")
+            || name == "bundle"
+        {
+            return 1;
+        }
+        if name == "snowball"
+            || name == "egg"
+            || name == "ender_pearl"
+            || name == "bucket"
+            || name == "honey_bottle"
+            || name == "armor_stand"
+            || name == "written_book"
+            || name == "banner"
+            || name.ends_with("_banner")
+            || name.ends_with("_sign")
+            || name.ends_with("_hanging_sign")
+        {
+            return 16;
+        }
+        return MAX_STACK_SIZE;
+    }
     match network_id {
-        // Buckets, tools and weapons are single-stack in vanilla.
+        // Fallback for numeric ids without a canonical string mapping.
         325..=350 => 1,
         _ => MAX_STACK_SIZE,
     }

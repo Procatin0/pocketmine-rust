@@ -45,6 +45,8 @@ pub struct CoreHooks {
     /// Java entity ids for Bedrock runtime ids ([`Self::actor_entity_id`]).
     actor_ids: Mutex<HashMap<u64, i32>>,
     next_actor_id: Mutex<i32>,
+    /// Java entity ids mapped back to player names for cross-play combat (`attack` / `use_entity`).
+    player_ids: Mutex<HashMap<i32, String>>,
 }
 
 /// Java actor entity ids start here, above `entity_id_for`'s player range
@@ -52,11 +54,10 @@ pub struct CoreHooks {
 const FIRST_ACTOR_ENTITY_ID: i32 = 2_000_000;
 
 /// Bound for converted Java chunk payloads. One modern payload is
-/// ~62 KB (measured: 8.4 KB data + 53 KB light + heightmaps), and the
-/// view area at radius 10 is 441 columns per protocol, so 512 entries
-/// thrashed as soon as two protocols (or a moving window) competed.
-/// 1024 covers two full view areas of one protocol.
-const JAVA_PAYLOAD_CACHE_CAP: usize = 1024;
+/// ~62 KB (measured: 8.4 KB data + 53 KB light + heightmaps); at
+/// `view-distance: 16` a player holds 1,089 columns, so 2,560 covers
+/// two full view areas without FIFO eviction thrashing.
+const JAVA_PAYLOAD_CACHE_CAP: usize = 2560;
 /// Cold columns one `prefetch_blocking` call generates at most. Warm
 /// columns are skipped with a cache lookup, so a pass over the whole
 /// view area (441 columns) is cheap; the budget bounds the blocking
@@ -127,6 +128,7 @@ impl CoreHooks {
             modern_cache: Mutex::new(PayloadCache::new()),
             actor_ids: Mutex::new(HashMap::new()),
             next_actor_id: Mutex::new(FIRST_ACTOR_ENTITY_ID),
+            player_ids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -377,12 +379,22 @@ impl ServerHooks for CoreHooks {
                 x: f64::from(entity.position.x),
                 y: f64::from(entity.position.y),
                 z: f64::from(entity.position.z),
+                vx: f64::from(entity.motion.x),
+                vy: f64::from(entity.motion.y),
+                vz: f64::from(entity.motion.z),
+                on_ground: entity.on_ground,
                 yaw: f64::from(entity.yaw),
                 pitch: f64::from(entity.pitch),
                 head_yaw: f64::from(entity.head_yaw),
                 name_tag: entity.name_tag.clone(),
                 block_network_id: match entity.kind {
                     crate::entity::EntityKind::FallingBlock { block_id } => Some(block_id),
+                    _ => None,
+                },
+                item: match &entity.kind {
+                    crate::entity::EntityKind::Item { item, .. } => {
+                        crate::virtual_player::bedrock_item_to_virtual(item)
+                    }
                     _ => None,
                 },
             })
@@ -404,8 +416,36 @@ impl ServerHooks for CoreHooks {
         id
     }
 
+    /// Stable Java entity id per player name (`1_000_000..1_999_999`), recorded
+    /// so [`Self::attack_java_entity`] can resolve Java <-> Bedrock player targets.
+    fn entity_id_for(&self, name: &str) -> i32 {
+        let mut map = self.player_ids.lock();
+        if let Some((&id, _)) = map.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)) {
+            return id;
+        }
+        let mut hash: u32 = 0;
+        for byte in name.to_lowercase().as_bytes() {
+            hash = hash.wrapping_mul(31).wrapping_add(*byte as u32);
+        }
+        let mut id = 1_000_000 + (hash % 900_000) as i32;
+        while map.contains_key(&id) {
+            id = if id >= 1_899_999 { 1_000_000 } else { id + 1 };
+        }
+        map.insert(id, name.to_string());
+        id
+    }
+
     fn join_api(&self, _session_id: u64, peer: SocketAddr, snapshot: &PlayerSnapshot) {
         self.manager.clear_java_scoreboard_sent(&snapshot.name);
+        self.entity_id_for(&snapshot.name);
+        self.manager.join_virtual_player(
+            &snapshot.name,
+            snapshot.x,
+            snapshot.y,
+            snapshot.z,
+            snapshot.gamemode,
+            20.0,
+        );
         let mut player = PlayerContext::new(snapshot.name.clone(), peer);
         player.x = snapshot.x;
         player.y = snapshot.y;
@@ -435,6 +475,10 @@ impl ServerHooks for CoreHooks {
     }
 
     fn leave_api(&self, name: &str) {
+        self.manager.leave_virtual_player(name);
+        self.player_ids
+            .lock()
+            .retain(|_, existing| !existing.eq_ignore_ascii_case(name));
         self.manager.cleanup_transient_scoreboard(name);
         let player = self.manager.registry().get(name);
         self.manager.registry().remove_if_virtual(name);
@@ -452,6 +496,8 @@ impl ServerHooks for CoreHooks {
     }
 
     fn update_virtual_position(&self, name: &str, x: f64, y: f64, z: f64, yaw: f64, pitch: f64) {
+        self.manager
+            .update_virtual_position(name, x, y, z, yaw, pitch);
         if let Some(mut player) = self.manager.registry().get(name) {
             player.apply_position(x, y, z, yaw, pitch);
             player.head_yaw = yaw;
@@ -660,6 +706,112 @@ impl ServerHooks for CoreHooks {
     /// per-version `items.json` table) -> canonical block state -> network id
     /// (`block_states`). Before this, `placeBlock` always sent stone, so every
     /// Java placement reached Bedrock players as stone.
+    /// `World::useBreakOn()`: a survival Java break leaves one `ItemEntity`
+    /// per `$block->getDrops($item)` entry on the ground. The bridge does not
+    /// model the survival inventory, so the harvest resolves as "correct tool,
+    /// no enchantments" ([`crate::block_info::BreakTool::HARVESTING`]).
+    fn drop_block_loot(&self, x: i32, y: i32, z: i32, block_network_id: u32) -> bool {
+        if block_network_id == block_id::AIR {
+            return false;
+        }
+        self.manager.world().drop_block_item(
+            x,
+            y,
+            z,
+            block_network_id,
+            &crate::block_info::BreakTool::HARVESTING,
+            "",
+        );
+        true
+    }
+
+    fn drop_block_loot_with_item(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_network_id: u32,
+        protocol: i32,
+        held_item_id: Option<i32>,
+    ) -> bool {
+        if block_network_id == block_id::AIR {
+            return false;
+        }
+        let held_stack = held_item_id
+            .and_then(|id| bedrock_world::block_states::java_item_name(protocol, id))
+            .and_then(|name| {
+                let full = if name.starts_with("minecraft:") {
+                    name
+                } else {
+                    format!("minecraft:{name}")
+                };
+                crate::inventory::item_network_id(&full)
+                    .map(|net| bedrock_protocol::packets::item_stack::ItemStack::new(net, 1))
+            })
+            .unwrap_or_else(bedrock_protocol::packets::item_stack::ItemStack::empty);
+        let tool = crate::block_info::BreakTool::from_item(&held_stack);
+        let world = self.manager.world();
+        world.drop_block_item(x, y, z, block_network_id, &tool, "");
+        let seed = ((x as u64).wrapping_mul(0x9E37_79B1))
+            ^ ((y as u64).wrapping_mul(0x85EB_CA77))
+            ^ (z as u64);
+        let xp = crate::survival::ore_break_xp(block_network_id, &held_stack, seed);
+        if xp > 0 {
+            world.spawn_experience_orb(
+                Vector3f::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5),
+                xp,
+            );
+        }
+        true
+    }
+
+    fn is_breakable_block(&self, x: i32, y: i32, z: i32) -> bool {
+        let id = self.manager.world().block_at(x, y, z);
+        crate::survival::block_hardness(id).is_some()
+    }
+
+    fn evaluate_landing(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        fall_distance: f32,
+        is_flying: bool,
+    ) -> (bool, f32) {
+        use bedrock_world::block_states;
+        use crate::physics;
+
+        let world = self.manager.world();
+        let bx = x.floor() as i32;
+        let by = y.floor() as i32;
+        let bz = z.floor() as i32;
+        let feet_id = world.block_at(bx, by, bz);
+        if block_states::state_name(feet_id).is_some_and(physics::resets_fall_distance) {
+            return (true, 0.0);
+        }
+        let on_ground =
+            physics::is_on_ground(x as f32, y as f32, z as f32, |gx, gy, gz| world.block_at(gx, gy, gz));
+        if !on_ground || fall_distance <= 0.0 {
+            return (on_ground, 0.0);
+        }
+        let mut landing_id = feet_id;
+        let mut landing_name = block_states::state_name(landing_id);
+        if landing_name.map_or(true, |name| !block_states::has_collision(name)) {
+            landing_id = world.block_at(bx, by - 1, bz);
+            landing_name = block_states::state_name(landing_id);
+        }
+        let mut distance = fall_distance;
+        if let Some(name) = landing_name {
+            match physics::on_entity_land(name) {
+                physics::LandingEffect::Reset => distance = 0.0,
+                physics::LandingEffect::Multiply(factor) => distance *= factor,
+                physics::LandingEffect::None => {}
+            }
+        }
+        let damage = physics::calculate_fall_damage(distance, is_flying, 0);
+        (true, damage)
+    }
+
     /// A Java player dropped a block (`PlayerAction` `DROP_ITEM` /
     /// `DROP_ALL_ITEMS`): the shared world gets the same `ItemEntity` a
     /// Bedrock Q drop creates, thrown from the player's eye along the look
@@ -869,6 +1021,162 @@ impl ServerHooks for CoreHooks {
             })
             .collect()
     }
+
+    fn java_item_id(&self, protocol: i32, name: &str) -> Option<i32> {
+        bedrock_world::block_states::java_item_id(protocol, name)
+    }
+
+    fn java_item_name(&self, protocol: i32, id: i32) -> Option<String> {
+        bedrock_world::block_states::java_item_name(protocol, id)
+    }
+
+    fn virtual_vitals(&self, name: &str) -> Option<java_bridge::VirtualVitals> {
+        self.manager.virtual_player_vitals(name)
+    }
+
+    fn take_virtual_inventory_sync(&self, name: &str) -> Option<java_bridge::VirtualWindowSync> {
+        self.manager.take_virtual_inventory_sync(name)
+    }
+
+    fn select_hotbar_slot(&self, name: &str, slot: u8) -> bool {
+        self.manager.select_virtual_hotbar_slot(name, slot)
+    }
+
+    fn set_creative_slot_item(
+        &self,
+        name: &str,
+        java_slot: i16,
+        item: Option<java_bridge::VirtualItem>,
+    ) -> bool {
+        self.manager
+            .set_virtual_creative_slot(name, java_slot, item)
+    }
+
+    fn click_virtual_window(
+        &self,
+        name: &str,
+        window_id: u8,
+        slot: i16,
+        button: i8,
+        mode: i32,
+    ) -> bool {
+        self.manager
+            .click_virtual_window(name, window_id, slot, button, mode)
+    }
+
+    fn close_virtual_window(&self, name: &str, window_id: u8) {
+        self.manager.close_virtual_window(name, window_id);
+    }
+
+    fn drop_virtual_held_item(
+        &self,
+        name: &str,
+        all: bool,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        self.manager
+            .drop_virtual_held_item(name, all, x, y, z, yaw, pitch)
+    }
+
+    fn break_block_survival(&self, name: &str, x: i32, y: i32, z: i32) -> bool {
+        self.manager.break_block_virtual(name, x, y, z)
+    }
+
+    fn place_block_survival(
+        &self,
+        name: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: i32,
+        yaw: f32,
+    ) -> bool {
+        let Some((gamemode, held)) = self.manager.virtual_held_item_state(name) else {
+            return false;
+        };
+        if gamemode == 2 || gamemode == 3 || held.is_empty() {
+            return false;
+        }
+        let Some(raw) = crate::inventory::item_canonical_name(held.network_id) else {
+            return false;
+        };
+        let bare = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        let Some(bedrock_name) = bedrock_world::block_states::java_to_bedrock_block_name(bare)
+        else {
+            return false;
+        };
+        let Some(block_net_id) =
+            bedrock_world::java_chunk::ModernChunk::bedrock_network_id_for_name(
+                bedrock_name.as_ref(),
+            )
+        else {
+            return false;
+        };
+        if !self.place_block_oriented(x, y, z, block_net_id, face, yaw) {
+            return false;
+        }
+        if gamemode == 0 {
+            self.manager.consume_virtual_held_item(name);
+        }
+        true
+    }
+
+    fn interact_or_open_block(&self, name: &str, x: i32, y: i32, z: i32) -> bool {
+        let current = self.manager.world().block_at(x, y, z);
+        if let Some(kind) =
+            bedrock_world::block_states::interact(current).and_then(|i| i.open_container)
+        {
+            self.manager.open_virtual_container(name, kind, (x, y, z));
+            return true;
+        }
+        self.interact_block(x, y, z)
+    }
+
+    fn use_held_item(&self, name: &str, hand: i32) -> bool {
+        self.manager.use_held_item_virtual(name, hand)
+    }
+
+    fn attack_java_entity(&self, attacker_name: &str, target_java_id: i32) -> bool {
+        let target_player = self.player_ids.lock().get(&target_java_id).cloned();
+        if let Some(target_name) = target_player {
+            return self.manager.attack_entity_from_virtual(
+                attacker_name,
+                Some(&target_name),
+                None,
+            );
+        }
+        let target_actor = self
+            .actor_ids
+            .lock()
+            .iter()
+            .find_map(|(&runtime_id, &java_id)| (java_id == target_java_id).then_some(runtime_id));
+        if let Some(runtime_id) = target_actor {
+            return self
+                .manager
+                .attack_entity_from_virtual(attacker_name, None, Some(runtime_id));
+        }
+        false
+    }
+
+    fn apply_virtual_fall_damage(&self, name: &str, _fall_distance: f32, damage: f32) {
+        self.manager.apply_virtual_fall_damage(name, damage);
+    }
+
+    fn respawn_virtual_player(&self, name: &str) -> Option<(f64, f64, f64)> {
+        self.manager.respawn_virtual_player(name)
+    }
+
+    fn take_virtual_pickups(&self, name: &str) -> Vec<(u64, i32)> {
+        self.manager.take_virtual_pickups(name)
+    }
+
+    fn take_virtual_titles(&self, name: &str) -> Vec<java_bridge::VirtualTitle> {
+        self.manager.take_virtual_titles(name)
+    }
 }
 
 fn value_get(value: &serde_json::Value, key: &str) -> Option<i64> {
@@ -1059,8 +1367,16 @@ mod tests {
         // must be rebuilt and must differ from the stale ones.
         let world = hooks.manager.world().clone();
         let before = world.block_at(2 * 16 + 3, 64, -1 * 16 + 5);
-        assert!(world.set_block(2 * 16 + 3, 64, -1 * 16 + 5, 12345));
-        assert_ne!(before, 12345);
+        // A block with a 1.12.2 translation: an unmapped id renders as air in
+        // both payloads, so the legacy bytes would rightly stay identical.
+        let stone = bedrock_world::block_states::network_id("stone").unwrap();
+        let placed = if before == stone {
+            bedrock_world::block_states::network_id("dirt").unwrap()
+        } else {
+            stone
+        };
+        assert!(world.set_block(2 * 16 + 3, 64, -1 * 16 + 5, placed));
+        assert_ne!(before, placed);
         let rebuilt = hooks.modern_chunk(775, 2, -1).expect("modern rebuild");
         assert_ne!(rebuilt, first);
         assert_ne!(hooks.legacy_chunk(2, -1).expect("legacy rebuild"), legacy);
@@ -1149,6 +1465,10 @@ mod tests {
         assert_eq!(regs[0].len(), 19840, "first registry len 775");
         let tags = hooks.tags_payload(775);
         assert_eq!(tags.len(), 20152, "tags len 775");
+        let regs777 = hooks.registry_payloads(777);
+        assert_eq!(regs777.len(), 32, "registry count 777");
+        let tags777 = hooks.tags_payload(777);
+        assert!(!tags777.is_empty(), "tags len 777");
         // Full decode must consume every byte (minecraft-data
         // packet_tags schema: varInt(count) + per-registry
         // identifier(tagType) + varInt(count) + identifier(tagName)
@@ -1167,7 +1487,7 @@ mod tests {
         assert_eq!(offset, tags.len(), "tags payload must be fully consumed");
         // Fluid ids are stable (empty=0, flowing_water=1, water=2,
         // flowing_lava=3, lava=4) for every protocol.
-        for proto in [769, 770, 773, 774, 775] {
+        for proto in [769, 770, 773, 774, 775, 777] {
             let profile = java_protocol::ModernProfile::for_protocol(proto).unwrap();
             assert_eq!(
                 profile.tag_members("fluid", "water"),

@@ -47,6 +47,18 @@ pub const LEVEL_SOUND_BREAK: &str = "break";
 /// (`Liquid::liquidCollide()`).
 pub const LEVEL_SOUND_FIZZ: &str = "fizz";
 
+/// `LevelSoundEvent::LAUNCH` (PM `FireworkLaunchSound`).
+pub const LEVEL_SOUND_LAUNCH: &str = "launch";
+
+/// `LevelSoundEvent::BLAST` (PM `FireworkExplosionSound`).
+pub const LEVEL_SOUND_BLAST: &str = "blast";
+
+/// `LevelSoundEvent::LARGE_BLAST` (PM `FireworkLargeExplosionSound`).
+pub const LEVEL_SOUND_LARGE_BLAST: &str = "large.blast";
+
+/// `LevelSoundEvent::TWINKLE` (PM `FireworkCrackleSound`).
+pub const LEVEL_SOUND_TWINKLE: &str = "twinkle";
+
 /// Encodes a `LevelSoundEventPacket` payload for a non-actor sound.
 pub fn level_sound_event_wire(sound: &str, x: f32, y: f32, z: f32, extra_data: i32) -> Vec<u8> {
     level_sound_actor_event_wire(sound, x, y, z, extra_data, ":", -1)

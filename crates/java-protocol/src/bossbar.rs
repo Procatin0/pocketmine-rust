@@ -16,7 +16,7 @@
 //!
 //! `title` is a plain `string` on legacy 1.12.2 (340) and an
 //! `anonymousNbt` text component (`{"text": ...}`) on modern 1.21.4+
-//! (769-775), exactly like `system_chat`.
+//! (769-777), exactly like `system_chat`.
 //!
 //! Packet ids (S2C play, `play/toClient` mappings):
 //!
@@ -28,6 +28,7 @@
 //! | 773      | 1.21.9  | `0x09` (9)    |
 //! | 774      | 1.21.11 | `0x09` (9)    |
 //! | 775      | 26.1    | `0x09` (9)    |
+//! | 777      | 26.3    | `0x09` (9)    |
 //!
 //! The task's "BossBar packet 0x0C java?" is therefore the legacy id only;
 //! modern profiles use 0x0A/0x09. Colours here are the Java 7-colour set
@@ -45,7 +46,7 @@ use crate::{nbt, protocol};
 pub const S2C_BOSS_BAR_LEGACY: i32 = 0x0C;
 /// 1.21.4 / 769 `boss_bar` id.
 pub const S2C_BOSS_BAR_769: i32 = 0x0A;
-/// 1.21.5+ / 770-775 `boss_bar` id.
+/// 1.21.5+ / 770-777 `boss_bar` id.
 pub const S2C_BOSS_BAR_770_PLUS: i32 = 0x09;
 
 /// `boss_bar` actions (`action` field).
@@ -75,7 +76,7 @@ pub fn boss_bar_packet_id(protocol: i32) -> Option<i32> {
     match protocol {
         340 => Some(S2C_BOSS_BAR_LEGACY),
         769 => Some(S2C_BOSS_BAR_769),
-        770 | 773 | 774 | 775 => Some(S2C_BOSS_BAR_770_PLUS),
+        770 | 773 | 774 | 775 | 777 => Some(S2C_BOSS_BAR_770_PLUS),
         _ => None,
     }
 }
@@ -240,6 +241,7 @@ mod tests {
         assert_eq!(boss_bar_packet_id(773), Some(0x09));
         assert_eq!(boss_bar_packet_id(774), Some(0x09));
         assert_eq!(boss_bar_packet_id(775), Some(0x09));
+        assert_eq!(boss_bar_packet_id(777), Some(0x09));
         assert_eq!(boss_bar_packet_id(1), None);
     }
 
@@ -268,7 +270,7 @@ mod tests {
         assert_eq!(legacy[26], 0, "flags");
         // Modern: same header, but the title slot is anonymous NBT
         // (compound 10 + string tag 8 + "text"), not a plain string.
-        let modern = add_payload(&uuid, 775, "Hi", 0.5, COLOR_RED, 0, 0);
+        let modern = add_payload(&uuid, 777, "Hi", 0.5, COLOR_RED, 0, 0);
         assert_eq!(&modern[0..16], &uuid);
         assert_eq!(modern[16], 0x00);
         assert_eq!(modern[17], 10, "NBT compound");
@@ -304,7 +306,7 @@ mod tests {
 
     #[test]
     fn add_frame_is_length_prefixed() {
-        let frame = add_frame(&uuid(), 775, "Hi", 1.0, COLOR_PURPLE, 0, 0).unwrap();
+        let frame = add_frame(&uuid(), 777, "Hi", 1.0, COLOR_PURPLE, 0, 0).unwrap();
         let mut offset = 0;
         let len = protocol::read_var_int(&frame, &mut offset).unwrap();
         assert_eq!(len as usize, frame.len() - offset);

@@ -117,6 +117,54 @@ pub const PHP_RUNTIME_FILES: &[(&str, &str)] = &[
     // `Player::save()`'s `class_exists` guard never fired.
     ("PlayerDataSaveEvent.php", include_str!("../../php/PlayerDataSaveEvent.php")),
     ("plugin.php", include_str!("../../php/plugin.php")),
+    (
+        "network_compat.php",
+        include_str!("../../php/network_compat.php"),
+    ),
+    (
+        "event_compat.php",
+        include_str!("../../php/event_compat.php"),
+    ),
+    (
+        "data_compat.php",
+        include_str!("../../php/data_compat.php"),
+    ),
+    (
+        "world_compat.php",
+        include_str!("../../php/world_compat.php"),
+    ),
+    (
+        "world_sound_compat.php",
+        include_str!("../../php/world_sound_compat.php"),
+    ),
+    (
+        "entity_compat.php",
+        include_str!("../../php/entity_compat.php"),
+    ),
+    (
+        "command_compat.php",
+        include_str!("../../php/command_compat.php"),
+    ),
+    (
+        "misc_compat.php",
+        include_str!("../../php/misc_compat.php"),
+    ),
+    (
+        "infra_compat.php",
+        include_str!("../../php/infra_compat.php"),
+    ),
+    (
+        "inventory_compat.php",
+        include_str!("../../php/inventory_compat.php"),
+    ),
+    (
+        "services_compat.php",
+        include_str!("../../php/services_compat.php"),
+    ),
+    (
+        "network_mcpe_compat.php",
+        include_str!("../../php/network_mcpe_compat.php"),
+    ),
     ("autoload.php", include_str!("../../php/autoload.php")),
     ("ipc.php", include_str!("../../php/ipc.php")),
     ("bootstrap.php", include_str!("../../php/bootstrap.php")),
@@ -219,7 +267,7 @@ mod tests {
     /// requires: `runtime_files.php` itself and `bootstrap.php`.
     #[test]
     fn runtime_list_matches_runtime_manifest() {
-        assert_eq!(PHP_RUNTIME_FILES.len(), 61, "runtime file count");
+        assert_eq!(PHP_RUNTIME_FILES.len(), 73, "runtime file count");
         let manifest = PHP_RUNTIME_FILES
             .iter()
             .find(|(name, _)| *name == "runtime_files.php")

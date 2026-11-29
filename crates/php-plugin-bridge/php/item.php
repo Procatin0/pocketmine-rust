@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 namespace {
-    // Pure PHP equivalent of `morton2d_encode` when the C extension is not loaded.
+    // Equivalentes puros de la extension `morton` (morton2d/3d encode+decode).
+    // El bridge no carga la extension, asi que sin estos stubs `World::chunkHash()`,
+    // `blockHash()` y `getXZ()`/`getBlockXYZ()` fallan en tiempo de ejecucion.
     if (!function_exists('morton2d_encode')) {
         function morton2d_encode(int $x, int $y): int
         {
@@ -13,6 +15,56 @@ namespace {
                 $res |= (($y >> $i) & 1) << (2 * $i + 1);
             }
             return $res;
+        }
+    }
+
+    if (!function_exists('morton2d_decode')) {
+        /** @return array{int, int} */
+        function morton2d_decode(int $hash): array
+        {
+            $x = 0;
+            $y = 0;
+            for ($i = 0; $i < 32; $i++) {
+                $x |= (($hash >> (2 * $i)) & 1) << $i;
+                $y |= (($hash >> (2 * $i + 1)) & 1) << $i;
+            }
+            // Extiende el signo de 32 bits: PM5 admite coordenadas negativas.
+            if (($x & 0x80000000) !== 0) {
+                $x -= 0x100000000;
+            }
+            if (($y & 0x80000000) !== 0) {
+                $y -= 0x100000000;
+            }
+            return [$x, $y];
+        }
+    }
+
+    if (!function_exists('morton3d_encode')) {
+        function morton3d_encode(int $x, int $y, int $z): int
+        {
+            $res = 0;
+            for ($i = 0; $i < 21; $i++) {
+                $res |= (($x >> $i) & 1) << (3 * $i);
+                $res |= (($y >> $i) & 1) << (3 * $i + 1);
+                $res |= (($z >> $i) & 1) << (3 * $i + 2);
+            }
+            return $res;
+        }
+    }
+
+    if (!function_exists('morton3d_decode')) {
+        /** @return array{int, int, int} */
+        function morton3d_decode(int $hash): array
+        {
+            $x = 0;
+            $y = 0;
+            $z = 0;
+            for ($i = 0; $i < 21; $i++) {
+                $x |= (($hash >> (3 * $i)) & 1) << $i;
+                $y |= (($hash >> (3 * $i + 1)) & 1) << $i;
+                $z |= (($hash >> (3 * $i + 2)) & 1) << $i;
+            }
+            return [$x, $y, $z];
         }
     }
 }

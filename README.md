@@ -12,7 +12,7 @@
   <a href="https://github.com/Procatin0/pocketmine-rust/actions"><img src="https://img.shields.io/badge/build-passing-brightgreen?style=flat-square" alt="Build Status"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="License: GPL-3.0"/></a>
   <a href="#"><img src="https://img.shields.io/badge/bedrock-1.21.60%20(v2225)-green?style=flat-square" alt="Bedrock Protocol"/></a>
-  <a href="#"><img src="https://img.shields.io/badge/java-26.1%20%7C%201.21.4%20%7C%201.12.2-orange?style=flat-square" alt="Java Support"/></a>
+  <a href="#"><img src="https://img.shields.io/badge/java-26.3%20%7C%201.21.4%20%7C%201.12.2-orange?style=flat-square" alt="Java Support"/></a>
   <a href="#"><img src="https://img.shields.io/badge/performance-20%20TPS%20solid-purple?style=flat-square" alt="Performance"/></a>
   <a href="docs/wiki/"><img src="https://img.shields.io/badge/docs-wiki-blueviolet?style=flat-square" alt="Documentation"/></a>
 </p>
@@ -39,7 +39,7 @@
 
 ### 🎮 Native Cross-Play (Bedrock + Java)
 - **Zero Proxies Required**: Built-in `java-bridge` translates packets between Minecraft Java Edition (`25565`) and the central world state on the fly.
-- **Protocol Parity**: Supports modern **Minecraft Java 26.1 (Protocol 775)**, **1.21.4**, down to **1.12.2 (Protocol 340)**, alongside **Minecraft Bedrock 1.21.60 (Protocol 2225)**.
+- **Protocol Parity**: Supports modern **Minecraft Java 26.3 (Protocol 777)**, **26.1**, **1.21.4**, down to **1.12.2 (Protocol 340)**, alongside **Minecraft Bedrock 1.21.60 (Protocol 2225)**.
 - **Cross-Platform World Events**: Block breaking sound effects and particles (`LevelEvent` 2001 & Java `world_event` 2001) synchronize seamlessly across platforms.
 - **Unified Names & Nametags**: Clean nametag resolution and player-list synchronization between platforms.
 
@@ -76,7 +76,7 @@ pocketmine-rust/
 │   ├── bedrock-protocol/    # High-performance Bedrock packet codecs (Protocol 2225)
 │   ├── bedrock-world/       # Procedural world generation (Simplex, biomes, caves, populators) & chunk palettes
 │   ├── java-bridge/         # Live Java-to-Bedrock bridge & protocol translator
-│   ├── java-protocol/       # Minecraft Java Edition packet encoders & serializers (Protocols 340-775)
+│   ├── java-protocol/       # Minecraft Java Edition packet encoders & serializers (Protocols 340-777)
 │   ├── php-plugin-bridge/   # PocketMine-MP 5 PHP runtime, autoloader, event dispatcher, and IPC
 │   ├── nethernet-rs/        # NetherNet WebRTC/DTLS networking implementation
 │   └── raklib-rs/           # RakNet UDP networking implementation for Bedrock
@@ -154,6 +154,12 @@ Explore detailed documentation in the [`docs/wiki/`](docs/wiki/) directory:
 ---
 
 ## 🙏 Credits / Créditos
+
+- **[Horizon](https://github.com/horizon-rust/horizon)** (MIT License) — Clean-room Minecraft Java Edition reimplementation in Rust. Architecture patterns for vanilla world generation pipelines, noise routers, density functions (`sloped_cheese`, `final_density`), and procedural decorators.
+  
+  ```text
+  MIT License — Copyright (c) 2024-2026 Horizon Contributors
+  ```
 
 - **[cubiomes](https://github.com/Cubitect/cubiomes)** by **Cubitect** (MIT) — the
   world generator uses its Minecraft biome generator to decide the biome of every

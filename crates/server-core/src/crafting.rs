@@ -26,8 +26,9 @@ use bedrock_protocol::ItemStack;
 use serde_json::Value;
 
 use crate::inventory::{
-    item_network_id, max_stack_size, PlayerInventory, WINDOW_ID_ARMOR, WINDOW_ID_CRAFT_BIG,
-    WINDOW_ID_CRAFT_SMALL, WINDOW_ID_CURSOR, WINDOW_ID_INVENTORY, WINDOW_ID_OFFHAND,
+    item_network_id, max_stack_size, PlayerInventory, WINDOW_ID_ANVIL, WINDOW_ID_ARMOR,
+    WINDOW_ID_CRAFT_BIG, WINDOW_ID_CRAFT_SMALL, WINDOW_ID_CURSOR, WINDOW_ID_INVENTORY,
+    WINDOW_ID_OFFHAND,
 };
 
 /// PocketMine `CraftingGrid::SIZE_SMALL` (player 2x2 crafting).
@@ -1150,12 +1151,13 @@ pub fn creative_groups() -> Vec<bedrock_protocol::packets::creative_content::Cre
 pub use bedrock_protocol::packets::item_stack_request::{
     ItemStackContainerSlot, ItemStackRequest, ItemStackRequestAction, ItemStackRequestPacket,
     ACTION_CREATIVE_CREATE, ACTION_DESTROY, ACTION_DROP, ACTION_PLACE, ACTION_SWAP, ACTION_TAKE,
-    CREATED_ITEM_SLOT, UI_ARMOR, UI_ARMOR_ALT, UI_BARREL, UI_BLAST_FURNACE_INGREDIENT,
-    UI_BREWING_STAND_FUEL, UI_BREWING_STAND_INPUT, UI_BREWING_STAND_RESULT,
-    UI_COMBINED_HOTBAR_AND_INVENTORY, UI_CRAFTING_INPUT, UI_CRAFT_2X2_SLOT, UI_CRAFT_3X3_SLOT,
-    UI_CREATED_OUTPUT, UI_CURSOR, UI_FURNACE_FUEL, UI_FURNACE_INGREDIENT, UI_FURNACE_RESULT,
-    UI_HOTBAR, UI_HOTBAR_ALT, UI_INVENTORY, UI_INVENTORY_ALT, UI_LEVEL_ENTITY, UI_OFFHAND,
-    UI_OFFHAND_ALT, UI_SHULKER_BOX, UI_SMOKER_INGREDIENT,
+    CREATED_ITEM_SLOT, UI_ANVIL_INPUT, UI_ANVIL_MATERIAL, UI_ANVIL_RESULT, UI_ARMOR,
+    UI_ARMOR_ALT, UI_BARREL, UI_BLAST_FURNACE_INGREDIENT, UI_BREWING_STAND_FUEL,
+    UI_BREWING_STAND_INPUT, UI_BREWING_STAND_RESULT, UI_COMBINED_HOTBAR_AND_INVENTORY,
+    UI_CRAFTING_INPUT, UI_CRAFT_2X2_SLOT, UI_CRAFT_3X3_SLOT, UI_CREATED_OUTPUT, UI_CURSOR,
+    UI_FURNACE_FUEL, UI_FURNACE_INGREDIENT, UI_FURNACE_RESULT, UI_HOTBAR, UI_HOTBAR_ALT,
+    UI_INVENTORY, UI_INVENTORY_ALT, UI_LEVEL_ENTITY, UI_OFFHAND, UI_OFFHAND_ALT, UI_SHULKER_BOX,
+    UI_SMOKER_INGREDIENT,
 };
 pub use bedrock_protocol::packets::item_stack_response::{
     ItemStackResponseContainer, ItemStackResponseEntry, ItemStackResponsePacket,
@@ -1188,6 +1190,8 @@ pub fn ui_container_window(
         UI_ARMOR | UI_ARMOR_ALT => Some((WINDOW_ID_ARMOR, slot as u32)),
         UI_OFFHAND | UI_OFFHAND_ALT => Some((WINDOW_ID_OFFHAND, 0)),
         UI_CURSOR => Some((WINDOW_ID_CURSOR, 0)),
+        UI_ANVIL_INPUT => Some((WINDOW_ID_ANVIL, if slot == 1 { 1 } else { 0 })),
+        UI_ANVIL_MATERIAL => Some((WINDOW_ID_ANVIL, 1)),
         UI_CRAFTING_INPUT if (UI_CRAFT_2X2_SLOT..UI_CRAFT_2X2_SLOT + 4).contains(&slot) => {
             Some((WINDOW_ID_CRAFT_SMALL, (slot - UI_CRAFT_2X2_SLOT) as u32))
         }
@@ -1392,14 +1396,33 @@ fn apply_one_action(
             created.from_creative = true;
             true
         }
-        // Accepted no-ops: this server models no durability, beacon, loom,
-        // anvil or grindstone state, and rejecting them would abort inventory
-        // moves that happen to travel in the same request.
+        ItemStackRequestAction::CraftingRecipeOptional {
+            recipe_network_id,
+            filter_string_index: _,
+        } => {
+            if *recipe_network_id > 0
+                && begin_crafting(mgr, *recipe_network_id, 1, created)
+            {
+                return true;
+            }
+            if let Some(anvil) = inventory.window(WINDOW_ID_ANVIL) {
+                if anvil.len() >= 2 {
+                    if let Some(repair) = crate::anvil::anvil_combine(&anvil[0], &anvil[1]) {
+                        created.stack = Some(repair.result);
+                        created.from_creative = false;
+                        return true;
+                    }
+                }
+            }
+            true
+        }
+        // Accepted no-ops: this server models no beacon, loom, or grindstone
+        // state, and rejecting them would abort inventory moves that happen to
+        // travel in the same request.
         ItemStackRequestAction::CraftingCreateSpecificResult { .. }
         | ItemStackRequestAction::LabTableCombine
         | ItemStackRequestAction::BeaconPayment { .. }
         | ItemStackRequestAction::MineBlock { .. }
-        | ItemStackRequestAction::CraftingRecipeOptional { .. }
         | ItemStackRequestAction::CraftingGrindstone { .. }
         | ItemStackRequestAction::CraftingLoom { .. }
         | ItemStackRequestAction::CraftingReserved { .. }

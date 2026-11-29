@@ -51,6 +51,7 @@ async fn modern_flow_all_protocols() {
         (773, "Carol"),
         (774, "Alex"),
         (775, "Diana"),
+        (777, "Elena"),
     ];
     for (protocol, name) in protocols {
         let hooks = StubHooks::new(1).arc();
@@ -88,6 +89,11 @@ async fn modern_flow_all_protocols() {
         let mut r = Reader::new(&login[0].1[16..]);
         assert_eq!(r.read_string().as_deref(), Some(name));
         assert_eq!(r.read_varint(), Some(0), "properties");
+        if profile::login_success_has_session_id(protocol) {
+            assert_eq!(r.remaining(), 16, "26.3 login_success sessionId UUID");
+        } else {
+            assert_eq!(r.remaining(), 0);
+        }
 
         let registry_id = profile::packet_id(protocol, "registry_data").unwrap();
         let mut registry_ids = Vec::new();
@@ -122,8 +128,9 @@ async fn modern_flow_all_protocols() {
         );
         assert!(finish_seen, "protocol {protocol} finish_configuration");
 
-        // Tags 0x0d: parse registries/tags/members.
-        assert_eq!(profile::packet_id(protocol, "update_tags"), Some(13));
+        // Tags 0x0d (<=775) / 0x0e (777): parse registries/tags/members.
+        let expected_tags_id = if protocol >= 777 { 14 } else { 13 };
+        assert_eq!(profile::packet_id(protocol, "update_tags"), Some(expected_tags_id));
         let tags = tags_payload.expect("update_tags sent");
         let mut r = Reader::new(&tags);
         assert_eq!(r.read_varint(), Some(1));
@@ -191,6 +198,10 @@ async fn modern_flow_all_protocols() {
         r.pos += 1;
         assert_eq!(r.read_varint(), Some(0), "portal cooldown");
         assert_eq!(r.read_varint(), Some(63), "sea level");
+        if profile::join_game_has_online_mode(protocol) {
+            assert_eq!(r.data[r.pos], 0, "online mode (offline server)");
+            r.pos += 1;
+        }
         assert_eq!(r.data[r.pos], 0, "secure chat");
         r.pos += 1;
         assert_eq!(r.remaining(), 0, "join_game fully parsed");
@@ -272,7 +283,7 @@ async fn modern_entity_spawn_lpvec3_and_metadata_optional() {
     }
     let hooks = Hooks;
 
-    for (protocol, lp) in [(769, false), (770, false), (773, true), (775, true)] {
+    for (protocol, lp) in [(769, false), (770, false), (773, true), (775, true), (777, true)] {
         let mut session = JavaSession::new(1, "127.0.0.1:25565".parse().unwrap());
         session.protocol = protocol;
         session.username = Some("Steve".to_string());
@@ -346,7 +357,7 @@ async fn modern_player_info_update_gamemode_and_update_time() {
     }
     let hooks = Hooks;
 
-    for protocol in [769, 775] {
+    for protocol in [769, 775, 777] {
         let mut session = JavaSession::new(1, "127.0.0.1:25565".parse().unwrap());
         session.protocol = protocol;
         session.username = Some("Steve".to_string());

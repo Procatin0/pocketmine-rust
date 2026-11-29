@@ -36,13 +36,40 @@ fn init_windows_timer() {
     }
 }
 
+#[cfg(windows)]
+fn disable_quick_edit() {
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(nStdHandle: i32) -> *mut std::ffi::c_void;
+            fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
+            fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
+        }
+        const STD_INPUT_HANDLE: i32 = -10;
+        const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+        const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0u32;
+        if GetConsoleMode(handle, &mut mode) != 0 {
+            mode &= !ENABLE_QUICK_EDIT_MODE;
+            mode |= ENABLE_EXTENDED_FLAGS;
+            SetConsoleMode(handle, mode);
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn init_windows_timer() {}
+
+#[cfg(not(windows))]
+fn disable_quick_edit() {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     server_core::logging::init();
     init_windows_timer();
+    disable_quick_edit();
 
     let start_time = Instant::now();
 
@@ -164,8 +191,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // choice is the difference between the BDS-style terrain and the classic
     // PocketMine one. Log it once so a run can be identified from its log.
     info!(
-        "World generator: level-type {}, seed {}",
+        "World generator: level-type {}, generator {}, seed {}",
         config.level_type,
+        world_generator.name(),
         world_generator.seed()
     );
     let session_manager = Arc::new(SessionManager::with_generator_gamemode_and_view_distance(
@@ -363,7 +391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let hooks: Arc<dyn java_bridge::ServerHooks> = core_hooks.clone();
         Arc::new(java_bridge::JavaServer::new(hooks))
     };
-    info!("Java Edition listener starting on 0.0.0.0:25565 (java-bridge, native Rust, prioritized for Java 26.1)");
+    info!("Java Edition listener starting on 0.0.0.0:25565 (java-bridge, native Rust, prioritized for Java 26.3)");
     {
         let server = Arc::clone(&java_server);
         tokio::spawn(async move {
@@ -525,7 +553,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let plugin_manager = Arc::clone(&plugin_manager);
             let session_manager = Arc::clone(&session_manager);
             tokio::spawn(async move {
-                while let Some(tick) = tick_rx.recv().await {
+                while let Some(mut tick) = tick_rx.recv().await {
+                    // Coalesce stale ticks if the previous PHP pass took longer
+                    // than 50 ms so the sidecar catches up to real time instead
+                    // of draining a growing backlog.
+                    while let Ok(newer) = tick_rx.try_recv() {
+                        tick = newer;
+                    }
                     // Stop as soon as shutdown begins: pending heartbeats
                     // must not interleave with (or restart the worker
                     // during) plugin disabling.

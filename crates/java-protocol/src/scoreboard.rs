@@ -5,9 +5,9 @@
 //! in `target/javamc/protocol.json`.
 //!
 //! Packet ids are per-protocol (see `ModernProfile` tables and
-//! `java-bridge::profile`): `scoreboard_objective` is 100/99/104/104/106
-//! and `scoreboard_score` 104/103/108/108/110 for
-//! 769/770/773/774/775. Legacy 340 uses 0x42/0x45/0x3B (not 0x49/0x4A/
+//! `java-bridge::profile`): `scoreboard_objective` is 100/99/104/104/106/108
+//! and `scoreboard_score` 104/103/108/108/110/112 for
+//! 769/770/773/774/775/777. Legacy 340 uses 0x42/0x45/0x3B (not 0x49/0x4A/
 //! 0x4B: 0x49 is `sound_effect` in 340).
 //!
 //! Display positions use the Java ordering (list=0, sidebar=1,
@@ -34,7 +34,7 @@ pub const CRITERIA_DUMMY: &str = "dummy";
 // --- modern payloads -----------------------------------------------------
 
 /// `scoreboard_objective` create (action 0) / update (action 2) for
-/// 769-775: name, action, displayText (anonymous NBT text), render
+/// 769-777: name, action, displayText (anonymous NBT text), render
 /// type (varint), number_format (absent => default integer formatting,
 /// which also means no styling NBT follows).
 pub fn modern_objective_payload(name: &str, display_name: &str, action: i32) -> Vec<u8> {
@@ -61,7 +61,7 @@ pub fn modern_objective_remove(name: &str) -> Vec<u8> {
     payload
 }
 
-/// `scoreboard_score` (769-775): objective, entry name, value, no
+/// `scoreboard_score` (769-777): objective, entry name, value, no
 /// display_name override, no number_format (default integer).
 pub fn modern_score_payload(objective: &str, entry: &str, value: i32) -> Vec<u8> {
     let mut payload = protocol::string(entry);
@@ -73,7 +73,7 @@ pub fn modern_score_payload(objective: &str, entry: &str, value: i32) -> Vec<u8>
     payload
 }
 
-/// `reset_score` (769-775): entry name + objective (present). This is
+/// `reset_score` (769-777): entry name + objective (present). This is
 /// the modern score-removal packet (the old `scoreboard_score` action
 /// field no longer exists).
 pub fn modern_reset_score_payload(entry: &str, objective: &str) -> Vec<u8> {
@@ -156,6 +156,7 @@ mod tests {
             (773, 104, 108, 96, 77),
             (774, 104, 108, 96, 77),
             (775, 106, 110, 98, 79),
+            (777, 108, 112, 100, 80),
         ];
         for (proto, objective, score, display, reset) in expected {
             let profile = ModernProfile::for_protocol(proto).unwrap();

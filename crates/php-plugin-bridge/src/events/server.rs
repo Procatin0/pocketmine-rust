@@ -67,4 +67,45 @@ impl Event for ServerCommandEvent {
             self.cancelled = cancelled;
         }
     }
+
+    fn encode_wire(
+        &self,
+        w: &mut crate::runtime::wire::IgWriter<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        w.write_array_header(3);
+        w.write_map_entry("sender", |w| w.write_str(&self.sender));
+        w.write_map_entry("command", |w| w.write_str(&self.command));
+        w.write_map_entry("cancelled", |w| w.write_bool(self.cancelled));
+        Ok(())
+    }
+
+    fn apply_wire(
+        &mut self,
+        reader: &mut crate::runtime::wire::IgReader<'_>,
+    ) -> Result<(), crate::error::PluginError> {
+        crate::events::apply_wire_map(reader, |key, r| {
+            match key {
+                "sender" => {
+                    let val = r.read_value()?;
+                    if let Some(name) = val.as_str() {
+                        self.sender = name.to_string();
+                    } else if let Some(name) = val.get("name").and_then(Value::as_str) {
+                        self.sender = name.to_string();
+                    }
+                }
+                "command" => {
+                    if let Some(s) = r.read_opt_string()? {
+                        self.command = s;
+                    }
+                }
+                "cancelled" => {
+                    if let Some(b) = r.read_bool_opt()? {
+                        self.cancelled = b;
+                    }
+                }
+                _ => r.skip_value()?,
+            }
+            Ok(())
+        })
+    }
 }

@@ -6,6 +6,7 @@
 
 pub const AIR: u32 = -604749536i32 as u32;
 pub const STONE: u32 = -2144268767i32 as u32;
+pub const DEEPSLATE: u32 = 994207970u32;
 pub const DIRT: u32 = -2108756090i32 as u32;
 pub const GRASS_BLOCK: u32 = -567203660i32 as u32;
 pub const BEDROCK: u32 = -173245189i32 as u32;
@@ -13,6 +14,7 @@ pub const SAND: u32 = 138639715i32 as u32;
 pub const SANDSTONE: u32 = -1540286469i32 as u32;
 pub const GRAVEL: u32 = 1529044762i32 as u32;
 pub const WATER: u32 = 1211861802i32 as u32;
+pub const LAVA: u32 = 2765474998u32;
 /// Derived, not copied: `state_hash("minecraft:clay", &[])`, the same function
 /// the rest of these constants come from. `block_states` asserts every entry.
 pub const CLAY: u32 = 666874214u32;
@@ -111,6 +113,7 @@ pub fn is_transparent(id: u32) -> bool {
     matches!(
         id,
         AIR | WATER
+            | LAVA
             | SNOW_LAYER
             | SHORT_GRASS
             | TALL_GRASS
@@ -126,7 +129,7 @@ pub fn is_transparent(id: u32) -> bool {
 pub fn is_solid(id: u32) -> bool {
     !matches!(
         id,
-        AIR | WATER | SNOW_LAYER | SHORT_GRASS | TALL_GRASS | DANDELION | POPPY
+        AIR | WATER | LAVA | SNOW_LAYER | SHORT_GRASS | TALL_GRASS | DANDELION | POPPY
     )
 }
 
@@ -134,8 +137,7 @@ pub fn is_solid(id: u32) -> bool {
 pub fn can_override_for_tree(id: u32) -> bool {
     matches!(
         id,
-        AIR | WATER
-            | SNOW_LAYER
+        AIR | SNOW_LAYER
             | SHORT_GRASS
             | TALL_GRASS
             | DANDELION

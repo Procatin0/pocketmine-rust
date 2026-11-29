@@ -119,9 +119,17 @@ pub struct ActorTarget {
     pub entity: i32,
     /// Java `minecraft:entity_type` registry id for the observer's protocol.
     pub entity_type: i32,
+    /// True for `minecraft:item` (`ItemEntity`), which runs client gravity and
+    /// uses `updateInterval = 20` on modern Java clients.
+    pub is_item: bool,
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    /// Velocity in blocks per server tick (`Entity::$motion`).
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub on_ground: bool,
     /// Java yaw/pitch/head yaw (wire convention).
     pub yaw: f64,
     pub pitch: f64,
@@ -131,6 +139,8 @@ pub struct ActorTarget {
     /// `spawn_entity` `data` field: the Java global block state a falling
     /// block imitates, 0 for every other type.
     pub block_state: i32,
+    /// `(java_item_id, count)` for `minecraft:item` entities (`entity_metadata` index 8).
+    pub item: Option<(i32, i32)>,
 }
 
 /// An actor already spawned for this client (`seenActors`).
@@ -140,10 +150,22 @@ pub struct SeenActor {
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub on_ground: bool,
+    pub sim_x: f64,
+    pub sim_y: f64,
+    pub sim_z: f64,
+    pub sim_vx: f64,
+    pub sim_vy: f64,
+    pub sim_vz: f64,
+    pub ticks_since_sync: u32,
     pub yaw: f64,
     pub pitch: f64,
     pub head_yaw: f64,
     pub name_tag: String,
+    pub item: Option<(i32, i32)>,
 }
 
 pub struct JavaSession {
@@ -177,8 +199,22 @@ pub struct JavaSession {
     /// Selected hotbar index from `held_item_slot` (0..=8).
     pub held_slot: i16,
     pub health: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub xp_level: i32,
+    pub xp_progress: f32,
+    pub xp_total: i32,
+    pub fall_distance: f32,
+    pub dead: bool,
+    pub void_hurt_ticks: i32,
+    last_synced_hurt_ticks: i32,
+    open_window_kind: Option<String>,
     /// Chunks already sent (`sentChunks`).
     pub sent_chunks: HashSet<(i32, i32)>,
+    /// Block coordinates recently broken locally by this session (`handle_block_dig`),
+    /// so `JavaServer::tick_block_changes` suppresses the echo (`block_change` +
+    /// `world_event 2001`) back to the breaker while still broadcasting to others.
+    recent_local_breaks: HashMap<(i32, i32, i32), (u32, Instant)>,
     pub pending_chunks: VecDeque<(i32, i32)>,
     /// Consecutive ticks that streamed no column because everything left was
     /// still generating (`stream_chunks`). Drives the liveness fallback.
@@ -187,6 +223,9 @@ pub struct JavaSession {
     pub chunks_per_tick: Option<f32>,
     pub view_announced: bool,
     pub teleport_id: i32,
+    /// Unconfirmed server-initiated teleport `(id, sent_at)`; stale client
+    /// movement packets arriving before `teleport_confirm` are ignored.
+    pub pending_teleport: Option<(i32, Instant)>,
     pub keep_alive_id: i64,
     pub last_keep_alive: Instant,
     pub last_seen: Instant,
@@ -236,13 +275,25 @@ impl JavaSession {
             creative_counts: HashMap::new(),
             held_slot: 0,
             health: 20.0,
+            food: 20,
+            saturation: 5.0,
+            xp_level: 0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            fall_distance: 0.0,
+            dead: false,
+            void_hurt_ticks: 0,
+            last_synced_hurt_ticks: 0,
+            open_window_kind: None,
             sent_chunks: HashSet::new(),
+            recent_local_breaks: HashMap::new(),
             pending_chunks: VecDeque::new(),
             cold_stall_ticks: 0,
             last_chunk: None,
             chunks_per_tick: None,
             view_announced: false,
             teleport_id: 1,
+            pending_teleport: None,
             keep_alive_id: 0,
             last_keep_alive: now,
             last_seen: now,
@@ -278,6 +329,37 @@ impl JavaSession {
 
     pub fn has_sent_chunk(&self, cx: i32, cz: i32) -> bool {
         self.sent_chunks.contains(&(cx, cz))
+    }
+
+    pub(crate) fn record_local_break(&mut self, x: i32, y: i32, z: i32) {
+        const TTL: Duration = Duration::from_secs(5);
+        let now = Instant::now();
+        if self.recent_local_breaks.len() >= 128 {
+            self.recent_local_breaks
+                .retain(|_, (_, at)| now.duration_since(*at) <= TTL);
+        }
+        self.recent_local_breaks
+            .entry((x, y, z))
+            .and_modify(|(count, at)| {
+                *count = count.saturating_add(1);
+                *at = now;
+            })
+            .or_insert((1, now));
+    }
+
+    pub(crate) fn consume_local_break(&mut self, x: i32, y: i32, z: i32) -> bool {
+        const TTL: Duration = Duration::from_secs(5);
+        let Some((mut count, at)) = self.recent_local_breaks.remove(&(x, y, z)) else {
+            return false;
+        };
+        if at.elapsed() > TTL || count == 0 {
+            return false;
+        }
+        count -= 1;
+        if count > 0 {
+            self.recent_local_breaks.insert((x, y, z), (count, at));
+        }
+        true
     }
 
     pub fn pending_bytes(&self) -> usize {
@@ -332,6 +414,7 @@ impl JavaSession {
         }
         if self.playing {
             self.tick_count += 1;
+            self.void_hurt_ticks = self.void_hurt_ticks.saturating_sub(1);
             self.keep_alive(now);
             self.ensure_registered(hooks);
             self.maybe_update_position(hooks);
@@ -346,6 +429,7 @@ impl JavaSession {
             // `scoreboard_objective`/`scoreboard_score`/
             // `scoreboard_display_objective`/`reset_score`.
             self.deliver_scoreboard_frames(hooks);
+            self.sync_virtual_gameplay(hooks);
             if self.tick_count % 10 == 2 {
                 self.sync_gamemode(hooks);
             }
@@ -515,6 +599,9 @@ impl JavaSession {
         let mut payload = wire::offline_uuid(&name).to_vec();
         payload.extend_from_slice(&wire::string(&name));
         payload.extend_from_slice(&wire::varint(0));
+        if profile::login_success_has_session_id(self.protocol) {
+            payload.extend_from_slice(&wire::offline_uuid(&format!("session:{name}")));
+        }
         let id = profile::packet_id(self.protocol, "login_success").unwrap_or(2);
         self.send(id, &payload);
     }
@@ -616,6 +703,8 @@ impl JavaSession {
             hooks.world_time_running(),
         );
         self.send_position(true);
+        self.last_sent_pos = Some([self.x, self.y, self.z, self.yaw, self.pitch]);
+        self.last_pos_update_tick = self.tick_count;
         self.join_api(hooks);
         self.deliver_bossbar_frames(hooks);
         self.deliver_scoreboard_frames(hooks);
@@ -658,6 +747,9 @@ impl JavaSession {
         join.extend_from_slice(&wire::boolean(false));
         join.extend_from_slice(&wire::varint(0));
         join.extend_from_slice(&wire::varint(SEA_LEVEL));
+        if profile::join_game_has_online_mode(self.protocol) {
+            join.extend_from_slice(&wire::boolean(false));
+        }
         join.extend_from_slice(&wire::boolean(false));
         let id = profile::packet_id(self.protocol, "join_game").unwrap_or(44);
         self.send(id, &join);
@@ -667,6 +759,8 @@ impl JavaSession {
             hooks.world_time_running(),
         );
         self.send_position(true);
+        self.last_sent_pos = Some([self.x, self.y, self.z, self.yaw, self.pitch]);
+        self.last_pos_update_tick = self.tick_count;
         let gsc = profile::packet_id(self.protocol, "game_state_change").unwrap_or(35);
         self.send(gsc, &[13u8, 0, 0, 0, 0]);
         self.join_api(hooks);
@@ -703,15 +797,399 @@ impl JavaSession {
     // Play packets
     // ------------------------------------------------------------------
 
+    fn has_unconfirmed_teleport(&mut self) -> bool {
+        let Some((_, sent_at)) = self.pending_teleport else {
+            return false;
+        };
+        if sent_at.elapsed() > std::time::Duration::from_secs(3) {
+            self.pending_teleport = None;
+            return false;
+        }
+        true
+    }
+
+    fn handle_teleport_confirm(&mut self, payload: &[u8]) {
+        let mut r = wire::Reader::new(payload);
+        let Some(confirmed) = r.read_varint() else {
+            return;
+        };
+        if let Some((expected, _)) = self.pending_teleport {
+            if confirmed == expected {
+                self.pending_teleport = None;
+            }
+        }
+    }
+
+    fn send_health(&mut self) {
+        let payload = wire::update_health_payload(self.health, self.food, self.saturation);
+        let packet_id = if self.is_modern() {
+            profile::packet_id(self.protocol, "update_health")
+        } else {
+            Some(wire::S2C_UPDATE_HEALTH)
+        };
+        if let Some(id) = packet_id {
+            self.send(id, &payload);
+        }
+    }
+
+    fn send_experience(&mut self) {
+        let payload = wire::experience_payload(self.xp_progress, self.xp_level, self.xp_total);
+        let packet_id = if self.is_modern() {
+            profile::packet_id(self.protocol, "experience")
+        } else {
+            Some(wire::S2C_SET_EXPERIENCE)
+        };
+        if let Some(id) = packet_id {
+            self.send(id, &payload);
+        }
+    }
+
+    fn send_hurt_self(&mut self, hooks: &dyn ServerHooks) {
+        let own_id = self.entity_id(hooks);
+        if self.is_modern() {
+            let id = self.pid("hurt_animation");
+            self.send(id, &wire::hurt_animation_payload(own_id, 0.0));
+        } else {
+            self.send(
+                wire::S2C_ENTITY_STATUS,
+                &wire::entity_status_payload(own_id, 2),
+            );
+        }
+    }
+
+    fn send_java_title(&mut self, kind: crate::hooks::VirtualTitleKind, text: &str) {
+        use crate::hooks::VirtualTitleKind;
+        if self.is_modern() {
+            let key = match kind {
+                VirtualTitleKind::Title => "set_title_text",
+                VirtualTitleKind::Subtitle => "set_title_subtitle",
+                VirtualTitleKind::ActionBar => "action_bar",
+            };
+            let id = self.pid(key);
+            if id >= 0 {
+                self.send(id, &wire::nbt_text(text));
+            }
+        } else {
+            let action = match kind {
+                VirtualTitleKind::Title => 0,
+                VirtualTitleKind::Subtitle => 1,
+                VirtualTitleKind::ActionBar => 2,
+            };
+            let mut payload = wire::varint(action);
+            payload.extend_from_slice(&wire::string(&wire::chat_json(text)));
+            self.send(wire::S2C_TITLE, &payload);
+        }
+    }
+
+    fn item_to_modern_pair(
+        &self,
+        hooks: &dyn ServerHooks,
+        item: Option<&crate::hooks::VirtualItem>,
+    ) -> Option<(i32, i32)> {
+        let item = item?;
+        let id = hooks.java_item_id(self.protocol, &item.name)?;
+        Some((id, item.count.max(1)))
+    }
+
+    fn item_to_legacy_triple(
+        &self,
+        hooks: &dyn ServerHooks,
+        item: Option<&crate::hooks::VirtualItem>,
+    ) -> Option<(i32, i32, i32)> {
+        let item = item?;
+        let id = hooks.java_item_id(777, &item.name).or_else(|| {
+            // Legacy 340 numeric id fallback via common block/item ids if not tabled.
+            hooks.java_item_id(self.protocol, &item.name)
+        })?;
+        Some((id, item.count.max(1), item.meta))
+    }
+
+    fn send_window_items_proto(
+        &mut self,
+        hooks: &dyn ServerHooks,
+        window_id: u8,
+        state_id: i32,
+        slots: &[Option<crate::hooks::VirtualItem>],
+        carried: Option<&crate::hooks::VirtualItem>,
+    ) {
+        if self.is_modern() {
+            let mapped: Vec<Option<(i32, i32)>> = slots
+                .iter()
+                .map(|s| self.item_to_modern_pair(hooks, s.as_ref()))
+                .collect();
+            let carried_pair = self.item_to_modern_pair(hooks, carried);
+            let id = self.pid("window_items");
+            if id >= 0 {
+                self.send(
+                    id,
+                    &wire::window_items_modern(i32::from(window_id), state_id, &mapped, carried_pair),
+                );
+            }
+        } else {
+            let mapped: Vec<Option<(i32, i32, i32)>> = slots
+                .iter()
+                .map(|s| self.item_to_legacy_triple(hooks, s.as_ref()))
+                .collect();
+            self.send(
+                wire::S2C_WINDOW_ITEMS,
+                &wire::window_items_legacy(i32::from(window_id), &mapped),
+            );
+        }
+    }
+
+    /// Synchronizes authoritative server vitals, XP, hurt flash, inventory,
+    /// containers, pickups, and titles to this Java client.
+    pub fn sync_virtual_gameplay(&mut self, hooks: &dyn ServerHooks) {
+        if !self.is_playing() {
+            return;
+        }
+        let Some(name) = self.username.clone() else {
+            return;
+        };
+
+        if let Some(vitals) = hooks.virtual_vitals(&name) {
+            if vitals.hurt_ticks > self.last_synced_hurt_ticks && !vitals.is_dead {
+                self.send_hurt_self(hooks);
+            }
+            self.last_synced_hurt_ticks = vitals.hurt_ticks;
+
+            if (vitals.health - self.health).abs() > 0.01
+                || vitals.food != self.food
+                || (vitals.saturation - self.saturation).abs() > 0.05
+                || vitals.is_dead != self.dead
+            {
+                self.health = vitals.health;
+                self.food = vitals.food;
+                self.saturation = vitals.saturation;
+                self.dead = vitals.is_dead;
+                self.send_health();
+            }
+
+            if vitals.xp_level != self.xp_level
+                || vitals.xp_total != self.xp_total
+                || (vitals.xp_progress - self.xp_progress).abs() > 0.005
+            {
+                self.xp_level = vitals.xp_level;
+                self.xp_progress = vitals.xp_progress;
+                self.xp_total = vitals.xp_total;
+                self.send_experience();
+            }
+        }
+
+        if let Some(sync) = hooks.take_virtual_inventory_sync(&name) {
+            self.held_slot = i16::from(sync.held_slot);
+            for idx in 0..9i16 {
+                let slot_idx = (36 + idx) as usize;
+                if let Some(Some(vitem)) = sync.player_slots.get(slot_idx) {
+                    if let Some(id) = hooks.java_item_id(self.protocol, &vitem.name) {
+                        self.creative_slots.insert(36 + idx, id);
+                        self.creative_counts.insert(36 + idx, vitem.count);
+                    }
+                } else {
+                    self.creative_slots.remove(&(36 + idx));
+                    self.creative_counts.remove(&(36 + idx));
+                }
+            }
+
+            if let Some(closed_id) = sync.closed_window_id {
+                self.open_window_kind = None;
+                if self.is_modern() {
+                    let pid = self.pid("close_window");
+                    if pid >= 0 {
+                        self.send(pid, &wire::close_window_payload(closed_id, true));
+                    }
+                } else {
+                    self.send(
+                        wire::S2C_CLOSE_WINDOW,
+                        &wire::close_window_payload(closed_id, false),
+                    );
+                }
+            }
+
+            if sync.player_inv_dirty {
+                self.send_window_items_proto(
+                    hooks,
+                    0,
+                    sync.state_id,
+                    &sync.player_slots,
+                    sync.carried.as_ref(),
+                );
+            }
+
+            if let Some(win) = sync.open {
+                if win.open_screen {
+                    self.open_window_kind = Some(win.kind.clone());
+                    if self.is_modern() {
+                        if let Some(menu_type) = profile::container_type_id(&win.kind) {
+                            let pid = self.pid("open_window");
+                            if pid >= 0 {
+                                self.send(
+                                    pid,
+                                    &wire::open_window_modern(
+                                        i32::from(win.window_id),
+                                        menu_type,
+                                        &win.title,
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        self.send(
+                            wire::S2C_OPEN_WINDOW,
+                            &wire::open_window_legacy(win.window_id, &win.kind, &win.title),
+                        );
+                    }
+                }
+
+                let mut full_slots = win.slots;
+                if sync.player_slots.len() >= 45 {
+                    full_slots.extend_from_slice(&sync.player_slots[9..45]);
+                }
+                self.send_window_items_proto(
+                    hooks,
+                    win.window_id,
+                    sync.state_id,
+                    &full_slots,
+                    sync.carried.as_ref(),
+                );
+                let prop_id = if self.is_modern() {
+                    self.pid("craft_progress_bar")
+                } else {
+                    wire::S2C_CRAFT_PROGRESS_BAR
+                };
+                if prop_id >= 0 {
+                    for (prop, val) in win.properties {
+                        self.send(
+                            prop_id,
+                            &wire::craft_progress_bar_payload(
+                                win.window_id,
+                                prop,
+                                val,
+                                self.is_modern(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let pickups = hooks.take_virtual_pickups(&name);
+        if !pickups.is_empty() {
+            let own_id = self.entity_id(hooks);
+            let collect_id = if self.is_modern() {
+                self.pid("collect")
+            } else {
+                wire::S2C_COLLECT
+            };
+            for (actor_rt, count) in pickups {
+                let collected_id = hooks.actor_entity_id(actor_rt);
+                if collect_id >= 0 {
+                    self.send(collect_id, &wire::collect_payload(collected_id, own_id, count));
+                }
+                if self.seen_actors.remove(&actor_rt).is_some() {
+                    let mut payload = wire::varint(1);
+                    payload.extend_from_slice(&wire::varint(collected_id));
+                    let destroy_id = if self.is_modern() {
+                        self.pid("entity_destroy")
+                    } else {
+                        wire::S2C_ENTITY_DESTROY
+                    };
+                    if destroy_id >= 0 {
+                        self.send(destroy_id, &payload);
+                    }
+                }
+            }
+        }
+
+        for title in hooks.take_virtual_titles(&name) {
+            self.send_java_title(title.kind, &title.text);
+        }
+    }
+
+    pub fn apply_java_damage(&mut self, damage: f32) {
+        if damage <= 0.0 || self.dead || self.gamemode == 1 || self.gamemode == 3 {
+            return;
+        }
+        self.health = (self.health - damage).clamp(0.0, 20.0);
+        if self.health <= 0.0 {
+            self.dead = true;
+        }
+        self.send_health();
+    }
+
+    fn apply_client_move(
+        &mut self,
+        hooks: &dyn ServerHooks,
+        pos: Option<(f64, f64, f64)>,
+        rot: Option<(f32, f32)>,
+        legacy: bool,
+    ) {
+        if self.has_unconfirmed_teleport() {
+            return;
+        }
+        let mut dy = 0.0f32;
+        let mut pos_changed = false;
+        if let Some((x, y, z)) = pos {
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return;
+            }
+            let prev_y = self.y;
+            let new_y = if legacy { y - 64.0 } else { y };
+            dy = (new_y - prev_y) as f32;
+            self.x = x;
+            self.y = new_y;
+            self.z = z;
+            pos_changed = true;
+        }
+        if let Some((yaw, pitch)) = rot {
+            if !yaw.is_finite() || !pitch.is_finite() {
+                return;
+            }
+            self.yaw = wire::bedrock_yaw_to_java(yaw as f64);
+            self.pitch = wire::bedrock_pitch_to_java(pitch as f64);
+        }
+        if pos_changed && !self.dead && self.gamemode != 1 && self.gamemode != 3 {
+            if dy < 0.0 {
+                self.fall_distance += -dy;
+            }
+            let (on_ground, fall_dmg) = hooks.evaluate_landing(
+                self.x,
+                self.y,
+                self.z,
+                self.fall_distance,
+                self.gamemode == 1,
+            );
+            let name_opt = self.username.clone();
+            let has_core = name_opt
+                .as_deref()
+                .and_then(|n| hooks.virtual_vitals(n))
+                .is_some();
+            if on_ground {
+                let fell = self.fall_distance;
+                self.fall_distance = 0.0;
+                if fall_dmg > 0.0 {
+                    if let (true, Some(name)) = (has_core, name_opt.as_deref()) {
+                        hooks.apply_virtual_fall_damage(name, fell, fall_dmg);
+                        self.sync_virtual_gameplay(hooks);
+                    } else {
+                        self.apply_java_damage(fall_dmg);
+                    }
+                }
+            }
+            if !has_core && self.y < -68.0 && self.void_hurt_ticks == 0 {
+                self.void_hurt_ticks = 10;
+                self.apply_java_damage(4.0);
+            }
+        }
+        self.request_chunks(hooks);
+    }
+
     fn apply_position_look(&mut self, hooks: &dyn ServerHooks, payload: &[u8], legacy: bool) {
         let mut r = wire::Reader::new(payload);
         let (Some(x), Some(y), Some(z)) = (r.read_f64(), r.read_f64(), r.read_f64()) else {
             return;
         };
-        self.x = x;
-        self.y = if legacy { y - 64.0 } else { y };
-        self.z = z;
-        self.request_chunks(hooks);
+        self.apply_client_move(hooks, Some((x, y, z)), None, legacy);
     }
 
     /// Applies a sneak toggle from `entity_action` / `player_input` and
@@ -791,10 +1269,8 @@ impl JavaSession {
         let block_place_id = self.pid("block_place");
         let entity_action_id = self.pid("entity_action");
         match packet_id {
-            wire::C2S_KEEP_ALIVE
-            | wire::C2S_TELEPORT_CONFIRM
-            | wire::C2S_FLYING
-            | wire::C2S_ARM_ANIMATION => {}
+            wire::C2S_TELEPORT_CONFIRM => self.handle_teleport_confirm(payload),
+            wire::C2S_KEEP_ALIVE | wire::C2S_FLYING | wire::C2S_ARM_ANIMATION => {}
             wire::C2S_CHAT => {
                 let mut r = wire::Reader::new(payload);
                 if let Some(message) = r.read_string() {
@@ -807,9 +1283,7 @@ impl JavaSession {
             wire::C2S_LOOK => {
                 let mut r = wire::Reader::new(payload);
                 if let (Some(yaw), Some(pitch)) = (r.read_f32(), r.read_f32()) {
-                    self.yaw = yaw as f64;
-                    self.pitch = pitch as f64;
-                    self.request_chunks(hooks);
+                    self.apply_client_move(hooks, None, Some((yaw, pitch)), true);
                 }
             }
             wire::C2S_POSITION_LOOK => {
@@ -818,12 +1292,7 @@ impl JavaSession {
                 let rot = (r.read_f32(), r.read_f32());
                 if let (Some(x), Some(y), Some(z)) = pos {
                     if let (Some(yaw), Some(pitch)) = rot {
-                        self.x = x;
-                        self.y = y - 64.0;
-                        self.z = z;
-                        self.yaw = yaw as f64;
-                        self.pitch = pitch as f64;
-                        self.request_chunks(hooks);
+                        self.apply_client_move(hooks, Some((x, y, z)), Some((yaw, pitch)), true);
                     }
                 }
             }
@@ -841,9 +1310,22 @@ impl JavaSession {
             wire::C2S_CLIENT_COMMAND => {
                 let mut r = wire::Reader::new(payload);
                 if r.read_varint() == Some(0) {
-                    self.teleport(hooks, self.x, self.y, self.z, None, None);
+                    self.perform_respawn(hooks);
                 }
             }
+            wire::C2S_HELD_ITEM_SLOT => {
+                let mut r = wire::Reader::new(payload);
+                if let Some(slot) = r.read_u16() {
+                    self.held_slot = (slot as i16).clamp(0, 8);
+                    if let Some(name) = self.username.clone() {
+                        hooks.select_hotbar_slot(&name, self.held_slot as u8);
+                    }
+                }
+            }
+            wire::C2S_WINDOW_CLICK => self.handle_window_click(hooks, payload, true),
+            wire::C2S_CLOSE_WINDOW => self.handle_sb_close_window(hooks, payload, true),
+            wire::C2S_USE_ITEM => self.handle_use_item(hooks, payload),
+            wire::C2S_USE_ENTITY => self.handle_use_entity(hooks, payload),
             _ => {}
         }
     }
@@ -872,6 +1354,8 @@ impl JavaSession {
                     self.route_chat(hooks, &format!("/{command}"));
                 }
             }
+        } else if packet_id == self.pid("teleport_confirm") {
+            self.handle_teleport_confirm(payload);
         } else if packet_id == self.pid("sb_position") {
             self.apply_position_look(hooks, payload, false);
         } else if packet_id == self.pid("sb_position_look") {
@@ -880,21 +1364,22 @@ impl JavaSession {
             let rot = (r.read_f32(), r.read_f32());
             if let (Some(x), Some(y), Some(z)) = pos {
                 if let (Some(yaw), Some(pitch)) = rot {
-                    self.x = x;
-                    self.y = y;
-                    self.z = z;
-                    self.yaw = yaw as f64;
-                    self.pitch = pitch as f64;
-                    self.request_chunks(hooks);
+                    self.apply_client_move(hooks, Some((x, y, z)), Some((yaw, pitch)), false);
                 }
             }
         } else if packet_id == self.pid("sb_look") {
             let mut r = wire::Reader::new(payload);
             if let (Some(yaw), Some(pitch)) = (r.read_f32(), r.read_f32()) {
-                self.yaw = yaw as f64;
-                self.pitch = pitch as f64;
-                self.request_chunks(hooks);
+                self.apply_client_move(hooks, None, Some((yaw, pitch)), false);
             }
+        } else if packet_id == self.pid("sb_status_only")
+            || packet_id == self.pid("sb_keep_alive")
+            || packet_id == self.pid("client_tick_end")
+            || packet_id == self.pid("player_loaded")
+            || packet_id == self.pid("arm_animation")
+        {
+            // Keep-alive updates `last_seen` on socket read; tick-end, loaded,
+            // status-only, and swing carry no server position delta to apply.
         } else if packet_id == self.pid("chunk_batch_received") {
             let mut r = wire::Reader::new(payload);
             if let Some(rate) = r.read_f32() {
@@ -905,28 +1390,39 @@ impl JavaSession {
         } else if packet_id == self.pid("client_command") {
             let mut r = wire::Reader::new(payload);
             if r.read_varint() == Some(0) {
-                let spawn = hooks.spawn();
-                self.teleport(hooks, spawn.0, spawn.1, spawn.2, None, None);
+                self.perform_respawn(hooks);
             }
         } else if packet_id == self.pid("block_dig") {
             self.handle_block_dig(hooks, payload, false);
         } else if packet_id == self.pid("block_place") {
             self.handle_block_place(hooks, payload, false);
+        } else if packet_id == self.pid("use_item") {
+            self.handle_use_item(hooks, payload);
+        } else if profile::uses_separate_attack_packet(self.protocol)
+            && packet_id == self.pid("attack")
+        {
+            self.handle_attack(hooks, payload);
+        } else if packet_id == self.pid("use_entity") {
+            self.handle_use_entity(hooks, payload);
+        } else if packet_id == self.pid("window_click") {
+            self.handle_window_click(hooks, payload, false);
+        } else if packet_id == self.pid("sb_close_window") {
+            self.handle_sb_close_window(hooks, payload, false);
         } else if packet_id == self.pid("set_creative_slot") {
-            self.handle_creative_slot(payload);
+            self.handle_creative_slot(hooks, payload);
         } else if packet_id == self.pid("held_item_slot") {
             let mut r = wire::Reader::new(payload);
             if let Some(slot) = r.read_u16() {
-                self.held_slot = slot as i16;
+                self.held_slot = (slot as i16).clamp(0, 8);
+                if let Some(name) = self.username.clone() {
+                    hooks.select_hotbar_slot(&name, self.held_slot as u8);
+                }
             }
         } else if packet_id == self.pid("entity_action") {
             self.handle_entity_action(hooks, payload);
         } else if packet_id == self.pid("player_input") {
             self.handle_player_input(hooks, payload);
         } else if self.unhandled_ids.insert(packet_id) {
-            // Visibility for parity gaps: an id we never route would
-            // otherwise vanish without a trace (this is how the block_dig
-            // mapping would hide a break bug).
             hooks.log(format!(
                 "Java {}: paquete de juego no manejado id={} len={} (protocolo {})",
                 self.peer,
@@ -934,6 +1430,85 @@ impl JavaSession {
                 payload.len(),
                 self.protocol
             ));
+        }
+    }
+
+    fn perform_respawn(&mut self, hooks: &dyn ServerHooks) {
+        self.dead = false;
+        self.health = 20.0;
+        self.food = 20;
+        self.saturation = 5.0;
+        self.fall_distance = 0.0;
+        let spawn = self
+            .username
+            .as_deref()
+            .and_then(|n| hooks.respawn_virtual_player(n))
+            .unwrap_or_else(|| hooks.spawn());
+        self.send_health();
+        self.teleport(hooks, spawn.0, spawn.1, spawn.2, None, None);
+        self.sync_virtual_gameplay(hooks);
+    }
+
+    fn handle_window_click(&mut self, hooks: &dyn ServerHooks, payload: &[u8], legacy: bool) {
+        let Some((window_id, slot, button, mode)) = wire::parse_window_click(payload, legacy)
+        else {
+            return;
+        };
+        let Some(name) = self.username.clone() else {
+            return;
+        };
+        hooks.click_virtual_window(&name, window_id, slot, button, mode);
+        self.sync_virtual_gameplay(hooks);
+    }
+
+    fn handle_sb_close_window(&mut self, hooks: &dyn ServerHooks, payload: &[u8], legacy: bool) {
+        let mut r = wire::Reader::new(payload);
+        let win = if legacy {
+            r.read_i8().map(|v| v as u8)
+        } else {
+            r.read_varint().map(|v| v as u8)
+        };
+        self.open_window_kind = None;
+        if let (Some(win_id), Some(name)) = (win, self.username.clone()) {
+            hooks.close_virtual_window(&name, win_id);
+            self.sync_virtual_gameplay(hooks);
+        }
+    }
+
+    fn handle_use_item(&mut self, hooks: &dyn ServerHooks, payload: &[u8]) {
+        let mut r = wire::Reader::new(payload);
+        let hand = r.read_varint().unwrap_or(0);
+        if let Some(name) = self.username.clone() {
+            if hooks.use_held_item(&name, hand) {
+                self.sync_virtual_gameplay(hooks);
+            }
+        }
+    }
+
+    fn handle_attack(&mut self, hooks: &dyn ServerHooks, payload: &[u8]) {
+        let mut r = wire::Reader::new(payload);
+        let Some(target_id) = r.read_varint() else {
+            return;
+        };
+        if let Some(name) = self.username.clone() {
+            if hooks.attack_java_entity(&name, target_id) {
+                self.sync_virtual_gameplay(hooks);
+            }
+        }
+    }
+
+    fn handle_use_entity(&mut self, hooks: &dyn ServerHooks, payload: &[u8]) {
+        let mut r = wire::Reader::new(payload);
+        let Some(target_id) = r.read_varint() else {
+            return;
+        };
+        let action = r.read_varint();
+        if !profile::uses_separate_attack_packet(self.protocol) && action == Some(1) {
+            if let Some(name) = self.username.clone() {
+                if hooks.attack_java_entity(&name, target_id) {
+                    self.sync_virtual_gameplay(hooks);
+                }
+            }
         }
     }
 
@@ -967,19 +1542,30 @@ impl JavaSession {
             );
             return;
         };
-        // Java `PlayerAction` statuses: 0 = START_DESTROY_BLOCK,
-        // 1 = ABORT_DESTROY_BLOCK, 2 = STOP_DESTROY_BLOCK,
-        // 3 = DROP_ALL_ITEMS, 4 = DROP_ITEM (1.12 and 1.20+ use the same
-        // order). Dropping is not a block edit: the held stack leaves the
-        // hand as an item entity, exactly like the Bedrock Q key.
+        let name_opt = self.username.clone();
+        let has_core = name_opt
+            .as_deref()
+            .and_then(|n| hooks.virtual_vitals(n))
+            .is_some();
+
         if status == 3 || status == 4 {
-            self.drop_held_item(hooks, status == 3);
+            if let (true, Some(name)) = (has_core, name_opt.as_deref()) {
+                if hooks.drop_virtual_held_item(
+                    name,
+                    status == 3,
+                    self.x,
+                    self.y,
+                    self.z,
+                    self.yaw as f32,
+                    self.pitch as f32,
+                ) {
+                    self.sync_virtual_gameplay(hooks);
+                }
+            } else {
+                self.drop_held_item(hooks, status == 3);
+            }
             return;
         }
-        // Creative breaks on the *start* action (the block disappears
-        // instantly and the client never sends STOP), so requiring status 2
-        // silently dropped every creative break. Survival completes on
-        // status 2.
         let creative_instant = status == 0 && self.gamemode == 1;
         if status != 2 && !creative_instant {
             tracing::info!(
@@ -989,38 +1575,51 @@ impl JavaSession {
             return;
         }
         let canonical_y = if legacy { y - 64 } else { y };
-        // NOTE: reach gate intentionally disabled while diagnosing why Java
-        // block_dig coordinates arrive garbage (observed z=65609 vs player
-        // z≈14). Re-enable once the wire mapping is confirmed.
-        tracing::info!(
-            "java dig: status={} block=({},{},{}) player=({:.2},{:.2},{:.2}) gamemode={} payload_hex={}",
-            status, x, canonical_y, z, self.x, self.y, self.z, self.gamemode,
-            payload.iter().take(16).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ")
-        );
+        if has_core {
+            let Some(name) = name_opt.as_deref() else {
+                return;
+            };
+            if hooks.break_block_survival(name, x, canonical_y, z) {
+                self.send_block_change(hooks, x, canonical_y, z, "air", None);
+                self.record_local_break(x, canonical_y, z);
+                self.sync_virtual_gameplay(hooks);
+            } else {
+                self.send_block_change(hooks, x, canonical_y, z, "", None);
+            }
+            return;
+        }
+        if self.gamemode == 2
+            || self.gamemode == 3
+            || (self.gamemode == 0 && !hooks.is_breakable_block(x, canonical_y, z))
+        {
+            self.send_block_change(hooks, x, canonical_y, z, "", None);
+            return;
+        }
         let prev_id = hooks.block_network_id(x, canonical_y, z);
         let broke = hooks.break_block(x, canonical_y, z);
-        tracing::info!(
-            "java dig result: block=({},{},{}) broke={}",
-            x, canonical_y, z, broke
-        );
         if broke {
             self.send_block_change(hooks, x, canonical_y, z, "air", None);
-            let prev_state = match prev_id {
-                Some(pid) if self.is_modern() => hooks.modern_block_state(pid, self.protocol),
-                Some(pid) => hooks.legacy_block_state(pid),
-                None if self.is_modern() => 1,
-                None => 1 << 4,
-            };
-            self.send_world_event(hooks, 2001, x, canonical_y, z, prev_state, false);
+            self.record_local_break(x, canonical_y, z);
+            if self.gamemode == 0 {
+                if let Some(block) = prev_id {
+                    let held_slot = 36 + self.held_slot.clamp(0, 8);
+                    let held_item_id = self.creative_slots.get(&held_slot).copied();
+                    hooks.drop_block_loot_with_item(
+                        x,
+                        canonical_y,
+                        z,
+                        block,
+                        self.protocol,
+                        held_item_id,
+                    );
+                }
+            }
         } else {
             self.send_block_change(hooks, x, canonical_y, z, "", None);
         }
     }
 
-    /// `Player::dropItem()` for a Java client: throws the held creative
-    /// stack as an item entity through [`ServerHooks::drop_item`], so blocks
-    /// can be dropped here exactly like on Bedrock (`drop_all` throws the
-    /// whole stack, a plain drop one item).
+    /// `Player::dropItem()` fallback for mock-hook tests without `VirtualPlayerState`.
     fn drop_held_item(&mut self, hooks: &dyn ServerHooks, drop_all: bool) {
         let slot = 36 + self.held_slot.clamp(0, 8);
         let Some(item_id) = self.creative_slots.get(&slot).copied() else {
@@ -1045,7 +1644,7 @@ impl JavaSession {
 
     fn handle_block_place(&mut self, hooks: &dyn ServerHooks, payload: &[u8], legacy: bool) {
         let mut r = wire::Reader::new(payload);
-        let (position, face, block_id) = if !legacy {
+        let (position, face, legacy_block_id) = if !legacy {
             let (Some(_hand), Some(pos), Some(face)) =
                 (r.read_varint(), r.read_position(), r.read_varint())
             else {
@@ -1060,35 +1659,31 @@ impl JavaSession {
             r.pos += 1;
             let Some(item_id) = r.read_u16() else { return };
             let item_id = item_id as i16 as i32;
-            // A negative/zero item id is an empty hand, which places nothing.
             let block_id = (item_id > 0).then_some(item_id as u32);
             (pos, face_byte as i32, block_id)
         };
-        // PM `World::useItemOn()`: the clicked block's `onInteract()` runs
-        // before item placement and consumes the click (buttons, levers,
-        // fence gates). It needs no inventory, so it also works outside
-        // creative — the gate below only guards the placement itself.
         let (cx, cy, cz) = if legacy {
             (position.0, position.1 - 64, position.2)
         } else {
             position
         };
-        if hooks.interact_block(cx, cy, cz) {
+        let name_opt = self.username.clone();
+        let has_core = name_opt
+            .as_deref()
+            .and_then(|n| hooks.virtual_vitals(n))
+            .is_some();
+
+        if has_core {
+            if let Some(name) = name_opt.as_deref() {
+                if hooks.interact_or_open_block(name, cx, cy, cz) {
+                    self.sync_virtual_gameplay(hooks);
+                    return;
+                }
+            }
+        } else if hooks.interact_block(cx, cy, cz) {
             return;
         }
-        // An empty hand (or an item that is not a block) places nothing:
-        // `World::useItemOn()` only reaches `Block::place()` when the held
-        // item has a block. Inventing a fallback here made every right click
-        // with an empty hand drop a stone block.
-        let Some(block_id) = block_id else {
-            return;
-        };
-        if self.gamemode != 1 {
-            self.send_chat(
-                "Colocar bloques desde Java solo está disponible en modo creativo por ahora (sin inventario). Usa /gamemode creative.",
-            );
-            return;
-        }
+
         let offsets = [
             (0, -1, 0),
             (0, 1, 0),
@@ -1108,9 +1703,27 @@ impl JavaSession {
         if legacy {
             ty -= 64;
         }
-        // The clicked face and the yaw decide the state of doors, trapdoors,
-        // fence gates and pistons (`Block::place()`); a door also occupies the
-        // cell above.
+
+        if has_core {
+            if let Some(name) = name_opt.as_deref() {
+                if hooks.place_block_survival(name, tx, ty, tz, face, self.yaw as f32) {
+                    self.sync_virtual_gameplay(hooks);
+                } else {
+                    self.send_block_change(hooks, tx, ty, tz, "", None);
+                }
+            }
+            return;
+        }
+
+        let Some(block_id) = legacy_block_id else {
+            return;
+        };
+        if self.gamemode != 1 {
+            self.send_chat(
+                "Colocar bloques desde Java solo está disponible en modo creativo por ahora (sin inventario). Usa /gamemode creative.",
+            );
+            return;
+        }
         if !hooks.place_block_oriented(tx, ty, tz, block_id, face, self.yaw as f32) {
             self.send_block_change(hooks, tx, ty, tz, "", None);
         }
@@ -1119,7 +1732,7 @@ impl JavaSession {
     /// Records a creative inventory slot (`SetCreativeModeSlot`):
     /// `slot i16`, then a `Slot` (`count` varint, and only when non-zero the
     /// item id varint; the component lists are not read).
-    fn handle_creative_slot(&mut self, payload: &[u8]) {
+    fn handle_creative_slot(&mut self, hooks: &dyn ServerHooks, payload: &[u8]) {
         let mut r = wire::Reader::new(payload);
         let Some(slot) = r.read_u16() else { return };
         let slot = slot as i16;
@@ -1129,12 +1742,28 @@ impl JavaSession {
         } else {
             0
         };
-        if item == 0 {
+        if item == 0 || count <= 0 {
             self.creative_slots.remove(&slot);
             self.creative_counts.remove(&slot);
+            if let Some(name) = self.username.clone() {
+                hooks.set_creative_slot_item(&name, slot, None);
+            }
         } else {
             self.creative_slots.insert(slot, item);
             self.creative_counts.insert(slot, count);
+            if let Some(name) = self.username.clone() {
+                if let Some(item_name) = hooks.java_item_name(self.protocol, item) {
+                    hooks.set_creative_slot_item(
+                        &name,
+                        slot,
+                        Some(crate::hooks::VirtualItem {
+                            name: item_name,
+                            count,
+                            meta: 0,
+                        }),
+                    );
+                }
+            }
         }
     }
 
@@ -1159,7 +1788,9 @@ impl JavaSession {
     // ------------------------------------------------------------------
 
     fn maybe_update_position(&mut self, hooks: &dyn ServerHooks) {
-        let current = [self.x, self.y, self.z, self.yaw, self.pitch];
+        let yaw = wire::bedrock_yaw_to_java(self.yaw);
+        let pitch = wire::bedrock_pitch_to_java(self.pitch);
+        let current = [self.x, self.y, self.z, yaw, pitch];
         let Some(last) = self.last_sent_pos else {
             self.update_player_position(hooks);
             self.last_sent_pos = Some(current);
@@ -1204,16 +1835,20 @@ impl JavaSession {
             self.y,
             self.z,
             wire::java_yaw_to_bedrock(self.yaw),
-            self.pitch,
+            wire::bedrock_pitch_to_java(self.pitch),
         );
+    }
+
+    fn angle_diff(a: f64, b: f64) -> f64 {
+        ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs()
     }
 
     fn pos_differs(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, last: [f64; 5]) -> bool {
         (x - last[0]).abs() > 0.001
             || (y - last[1]).abs() > 0.001
             || (z - last[2]).abs() > 0.001
-            || (yaw - last[3]).abs() > 0.01
-            || (pitch - last[4]).abs() > 0.01
+            || Self::angle_diff(yaw, last[3]) > 0.01
+            || Self::angle_diff(pitch, last[4]) > 0.01
     }
 
     fn has_teleport_pending(&self, hooks: &dyn ServerHooks) -> bool {
@@ -1322,13 +1957,14 @@ impl JavaSession {
         self.y = y;
         self.z = z;
         if let Some(yaw) = yaw {
-            self.yaw = yaw;
+            self.yaw = wire::bedrock_yaw_to_java(yaw);
         }
         if let Some(pitch) = pitch {
-            self.pitch = pitch;
+            self.pitch = wire::bedrock_pitch_to_java(pitch);
         }
         self.last_chunk = None;
         self.send_position(true);
+        self.pending_teleport = Some((self.teleport_id, Instant::now()));
         self.request_chunks(hooks);
         self.last_sent_pos = Some([self.x, self.y, self.z, self.yaw, self.pitch]);
         self.last_pos_update_tick = self.tick_count;
@@ -1682,12 +2318,6 @@ impl JavaSession {
         for (sx, sz) in outside {
             self.sent_chunks.remove(&(sx, sz));
             self.send_unload_chunk(sx, sz);
-            self.seen_entities.retain(|_, seen| {
-                (
-                    (seen.x / 16.0).floor() as i32,
-                    (seen.z / 16.0).floor() as i32,
-                ) != (sx, sz)
-            });
         }
         if self.is_modern() {
             let id = self.pid("update_view_position");
@@ -1938,40 +2568,16 @@ impl JavaSession {
             return;
         }
         let prev = self.seen_entities[key].clone();
-        let dist =
-            (target.x - prev.x).abs() + (target.y - prev.y).abs() + (target.z - prev.z).abs();
-        let rot_changed =
-            (target.yaw - prev.yaw).abs() > 0.01 || (target.pitch - prev.pitch).abs() > 0.01;
-        if dist > 8.0 {
-            let id = self.pid("entity_teleport");
-            self.send(
-                id,
-                &modern_teleport_payload(
-                    entity, target.x, target.y, target.z, target.yaw, target.pitch,
-                ),
-            );
-        } else if dist > 0.0001 {
-            let (dx, dy, dz) = (
-                wire::rel_delta(target.x - prev.x),
-                wire::rel_delta(target.y - prev.y),
-                wire::rel_delta(target.z - prev.z),
-            );
-            if rot_changed {
-                let id = self.pid("entity_move_look");
-                self.send(
-                    id,
-                    &move_look_payload(entity, dx, dy, dz, target.yaw, target.pitch),
-                );
-            } else {
-                let id = self.pid("rel_entity_move");
-                self.send(id, &rel_move_payload(entity, dx, dy, dz));
-            }
-        } else if rot_changed {
-            let id = self.pid("entity_look");
-            self.send(id, &look_payload(entity, target.yaw, target.pitch));
-        }
-        if (target.yaw - prev.yaw).abs() > 0.01
-            || (target.head_yaw - prev.head_yaw).abs() > 0.01
+        let (sx, sy, sz) = self.send_entity_motion(
+            false,
+            entity,
+            (prev.x, prev.y, prev.z, prev.yaw, prev.pitch),
+            (target.x, target.y, target.z, target.yaw, target.pitch),
+            false,
+            false,
+        );
+        if Self::angle_diff(target.yaw, prev.yaw) > 0.01
+            || Self::angle_diff(target.head_yaw, prev.head_yaw) > 0.01
         {
             let id = self.pid("entity_head_rotation");
             let mut payload = wire::varint(entity);
@@ -1987,9 +2593,9 @@ impl JavaSession {
             SeenEntity {
                 name: target.name.clone(),
                 entity,
-                x: target.x,
-                y: target.y,
-                z: target.z,
+                x: sx,
+                y: sy,
+                z: sz,
                 yaw: target.yaw,
                 pitch: target.pitch,
                 head_yaw: target.head_yaw,
@@ -2035,44 +2641,16 @@ impl JavaSession {
             return;
         }
         let prev = self.seen_entities[key].clone();
-        let dist =
-            (target.x - prev.x).abs() + (target.y - prev.y).abs() + (target.z - prev.z).abs();
-        let rot_changed =
-            (target.yaw - prev.yaw).abs() > 0.01 || (target.pitch - prev.pitch).abs() > 0.01;
-        if dist > 8.0 {
-            let mut payload = wire::varint(entity);
-            payload.extend_from_slice(&wire::double(target.x));
-            payload.extend_from_slice(&wire::double(target.y + 64.0));
-            payload.extend_from_slice(&wire::double(target.z));
-            payload.push(wire::angle(target.yaw) as u8);
-            payload.push(wire::angle(target.pitch) as u8);
-            payload.extend_from_slice(&wire::boolean(false));
-            self.send(wire::S2C_ENTITY_TELEPORT, &payload);
-        } else if dist > 0.0001 {
-            let (dx, dy, dz) = (
-                wire::rel_delta(target.x - prev.x),
-                wire::rel_delta(target.y - prev.y),
-                wire::rel_delta(target.z - prev.z),
-            );
-            if rot_changed {
-                self.send(
-                    wire::S2C_ENTITY_MOVE_LOOK,
-                    &move_look_payload(entity, dx, dy, dz, target.yaw, target.pitch),
-                );
-            } else {
-                self.send(
-                    wire::S2C_REL_ENTITY_MOVE,
-                    &rel_move_payload(entity, dx, dy, dz),
-                );
-            }
-        } else if rot_changed {
-            self.send(
-                wire::S2C_ENTITY_LOOK,
-                &look_payload(entity, target.yaw, target.pitch),
-            );
-        }
-        if (target.yaw - prev.yaw).abs() > 0.01
-            || (target.head_yaw - prev.head_yaw).abs() > 0.01
+        let (sx, sy, sz) = self.send_entity_motion(
+            true,
+            entity,
+            (prev.x, prev.y, prev.z, prev.yaw, prev.pitch),
+            (target.x, target.y, target.z, target.yaw, target.pitch),
+            false,
+            false,
+        );
+        if Self::angle_diff(target.yaw, prev.yaw) > 0.01
+            || Self::angle_diff(target.head_yaw, prev.head_yaw) > 0.01
         {
             let mut payload = wire::varint(entity);
             payload.push(wire::angle(target.head_yaw) as u8);
@@ -2089,9 +2667,9 @@ impl JavaSession {
             SeenEntity {
                 name: target.name.clone(),
                 entity,
-                x: target.x,
-                y: target.y,
-                z: target.z,
+                x: sx,
+                y: sy,
+                z: sz,
                 yaw: target.yaw,
                 pitch: target.pitch,
                 head_yaw: target.head_yaw,
@@ -2144,9 +2722,18 @@ impl JavaSession {
         let uuid = wire::offline_uuid(&format!("actor/{}", target.runtime_id));
         let id = self.pid("spawn_entity");
         self.send(id, &actor_spawn_payload(self.protocol, target, &uuid));
-        if !target.name_tag.is_empty() {
+        if let Some(meta_payload) =
+            modern_actor_metadata_payload(target.entity, &target.name_tag, target.item)
+        {
             let id = self.pid("entity_metadata");
-            self.send(id, &modern_nametag_payload(target.entity, &target.name_tag));
+            self.send(id, &meta_payload);
+        }
+        if target.on_ground {
+            let id = self.pid("rel_entity_move");
+            self.send(
+                id,
+                &rel_move_payload(self.protocol, target.entity, 0, 0, 0, true),
+            );
         }
         self.seen_actors.insert(
             target.runtime_id,
@@ -2155,69 +2742,304 @@ impl JavaSession {
                 x: target.x,
                 y: target.y,
                 z: target.z,
+                vx: target.vx,
+                vy: target.vy,
+                vz: target.vz,
+                on_ground: target.on_ground,
+                sim_x: target.x,
+                sim_y: target.y,
+                sim_z: target.z,
+                sim_vx: target.vx,
+                sim_vy: target.vy,
+                sim_vz: target.vz,
+                ticks_since_sync: 0,
                 yaw: target.yaw,
                 pitch: target.pitch,
                 head_yaw: target.head_yaw,
                 name_tag: target.name_tag.clone(),
+                item: target.item,
             },
         );
     }
 
-    fn move_actor(&mut self, target: &ActorTarget, prev: &SeenActor) {
-        let entity = target.entity;
-        let dist =
-            (target.x - prev.x).abs() + (target.y - prev.y).abs() + (target.z - prev.z).abs();
+    fn send_actor_velocity(&mut self, entity: i32, vx: f64, vy: f64, vz: f64) {
+        let id = self.pid("entity_velocity");
+        let mut payload = wire::varint(entity);
+        if profile::spawn_velocity_is_lp_vec3(self.protocol) {
+            payload.extend_from_slice(&wire::lp_vec3(vx, vy, vz));
+        } else {
+            for v in [vx, vy, vz] {
+                payload.extend_from_slice(&wire::short(velocity_short(v)));
+            }
+        }
+        self.send(id, &payload);
+    }
+
+    /// Emits `entity_teleport`, `entity_move_look`, `rel_entity_move`, or
+    /// `entity_look` using fixed-point `1/4096` deltas matching Java's
+    /// `VecDeltaCodec`, returning the exact `(x, y, z)` known to the client so
+    /// sub-quantization movement never drifts or gets discarded.
+    fn send_entity_motion(
+        &mut self,
+        legacy: bool,
+        entity: i32,
+        prev: (f64, f64, f64, f64, f64),
+        next: (f64, f64, f64, f64, f64),
+        on_ground: bool,
+        force_pos: bool,
+    ) -> (f64, f64, f64) {
+        let fixed = |v: f64| (v * 4096.0).floor() as i64;
+        let (px, py, pz) = (fixed(prev.0), fixed(prev.1), fixed(prev.2));
+        let (nx, ny, nz) = (fixed(next.0), fixed(next.1), fixed(next.2));
+        let (dx, dy, dz) = (nx - px, ny - py, nz - pz);
+        let fits_rel = (i16::MIN as i64..=i16::MAX as i64).contains(&dx)
+            && (i16::MIN as i64..=i16::MAX as i64).contains(&dy)
+            && (i16::MIN as i64..=i16::MAX as i64).contains(&dz);
         let rot_changed =
-            (target.yaw - prev.yaw).abs() > 0.01 || (target.pitch - prev.pitch).abs() > 0.01;
-        if dist > 8.0 {
-            let id = self.pid("entity_teleport");
-            self.send(
-                id,
-                &modern_teleport_payload(
-                    entity, target.x, target.y, target.z, target.yaw, target.pitch,
-                ),
-            );
-        } else if dist > 0.0001 {
-            let (dx, dy, dz) = (
-                wire::rel_delta(target.x - prev.x),
-                wire::rel_delta(target.y - prev.y),
-                wire::rel_delta(target.z - prev.z),
-            );
-            if rot_changed {
-                let id = self.pid("entity_move_look");
+            Self::angle_diff(next.3, prev.3) > 0.01 || Self::angle_diff(next.4, prev.4) > 0.01;
+        if !fits_rel {
+            if legacy {
+                let mut payload = wire::varint(entity);
+                payload.extend_from_slice(&wire::double(next.0));
+                payload.extend_from_slice(&wire::double(next.1 + 64.0));
+                payload.extend_from_slice(&wire::double(next.2));
+                payload.push(wire::angle(next.3) as u8);
+                payload.push(wire::angle(next.4) as u8);
+                payload.extend_from_slice(&wire::boolean(on_ground));
+                self.send(wire::S2C_ENTITY_TELEPORT, &payload);
+            } else {
+                let id = self.pid("entity_teleport");
                 self.send(
                     id,
-                    &move_look_payload(entity, dx, dy, dz, target.yaw, target.pitch),
+                    &modern_teleport_payload(
+                        entity, next.0, next.1, next.2, next.3, next.4, on_ground,
+                    ),
+                );
+            }
+            return (next.0, next.1, next.2);
+        }
+        if dx != 0 || dy != 0 || dz != 0 || (force_pos && !rot_changed) {
+            if rot_changed {
+                let id = if legacy {
+                    wire::S2C_ENTITY_MOVE_LOOK
+                } else {
+                    self.pid("entity_move_look")
+                };
+                self.send(
+                    id,
+                    &move_look_payload(
+                        self.protocol,
+                        entity,
+                        dx as i32,
+                        dy as i32,
+                        dz as i32,
+                        next.3,
+                        next.4,
+                        on_ground,
+                    ),
                 );
             } else {
-                let id = self.pid("rel_entity_move");
-                self.send(id, &rel_move_payload(entity, dx, dy, dz));
+                let id = if legacy {
+                    wire::S2C_REL_ENTITY_MOVE
+                } else {
+                    self.pid("rel_entity_move")
+                };
+                self.send(
+                    id,
+                    &rel_move_payload(
+                        self.protocol,
+                        entity,
+                        dx as i32,
+                        dy as i32,
+                        dz as i32,
+                        on_ground,
+                    ),
+                );
             }
-        } else if rot_changed {
-            let id = self.pid("entity_look");
-            self.send(id, &look_payload(entity, target.yaw, target.pitch));
+            let decode = |orig: f64, p_fixed: i64, d: i64| {
+                if d != 0 {
+                    (p_fixed + d) as f64 / 4096.0
+                } else {
+                    orig
+                }
+            };
+            return (
+                decode(prev.0, px, dx),
+                decode(prev.1, py, dy),
+                decode(prev.2, pz, dz),
+            );
         }
-        if (target.head_yaw - prev.head_yaw).abs() > 0.01 {
+        if rot_changed {
+            let id = if legacy {
+                wire::S2C_ENTITY_LOOK
+            } else {
+                self.pid("entity_look")
+            };
+            self.send(
+                id,
+                &look_payload(self.protocol, entity, next.3, next.4, on_ground),
+            );
+        }
+        (prev.0, prev.1, prev.2)
+    }
+
+    fn move_actor(&mut self, target: &ActorTarget, prev: &SeenActor) {
+        let entity = target.entity;
+        let ground_changed = target.on_ground != prev.on_ground;
+        let stopped_moving = (target.vx == 0.0 && target.vy == 0.0 && target.vz == 0.0)
+            && (prev.vx != 0.0 || prev.vy != 0.0 || prev.vz != 0.0);
+        let vel_diff_sq = (target.vx - prev.vx).powi(2)
+            + (target.vy - prev.vy).powi(2)
+            + (target.vz - prev.vz).powi(2);
+
+        let (sx, sy, sz, vx, vy, vz, sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_vz, ticks_since_sync) =
+            if target.is_item {
+                // `ItemEntity` runs gravity (0.04) and air drag (0.98) locally on
+                // the Java client and uses `updateInterval = 20` in `InterpolationHandler`:
+                // sending `rel_entity_move` on every flight tick resets its 20-step
+                // lerp every tick so it stalls behind in mid-air and snaps. Sync on
+                // ground transitions, velocity discontinuities (bounces/pushes), or
+                // every 20 ticks while in motion.
+                let (pred_vx, pred_vy, pred_vz) = if !prev.on_ground {
+                    (prev.sim_vx * 0.98, prev.sim_vy * 0.98 - 0.04, prev.sim_vz * 0.98)
+                } else {
+                    (prev.sim_vx * (0.98 * 0.6), 0.0, prev.sim_vz * (0.98 * 0.6))
+                };
+                let pred_x = prev.sim_x + pred_vx;
+                let pred_y = prev.sim_y + pred_vy;
+                let pred_z = prev.sim_z + pred_vz;
+                let pos_err_sq = (target.x - pred_x).powi(2)
+                    + (target.y - pred_y).powi(2)
+                    + (target.z - pred_z).powi(2);
+                let vel_err_sq = (target.vx - pred_vx).powi(2)
+                    + (target.vy - pred_vy).powi(2)
+                    + (target.vz - pred_vz).powi(2);
+                let delta_near_limit = (target.x - prev.x).abs() >= 5.0
+                    || (target.y - prev.y).abs() >= 5.0
+                    || (target.z - prev.z).abs() >= 5.0;
+                let moved = (target.x - prev.x).abs() > 1e-4
+                    || (target.y - prev.y).abs() > 1e-4
+                    || (target.z - prev.z).abs() > 1e-4;
+                let periodic = prev.ticks_since_sync >= 20 && (moved || vel_diff_sq > 1e-4);
+                let rot_changed = Self::angle_diff(target.yaw, prev.yaw) > 0.01
+                    || Self::angle_diff(target.pitch, prev.pitch) > 0.01;
+                let needs_sync = ground_changed
+                    || stopped_moving
+                    || pos_err_sq > 0.08 * 0.08
+                    || vel_err_sq > 0.03 * 0.03
+                    || delta_near_limit
+                    || periodic
+                    || rot_changed;
+                if needs_sync {
+                    let (sx, sy, sz) = self.send_entity_motion(
+                        false,
+                        entity,
+                        (prev.x, prev.y, prev.z, prev.yaw, prev.pitch),
+                        (target.x, target.y, target.z, target.yaw, target.pitch),
+                        target.on_ground,
+                        ground_changed,
+                    );
+                    if stopped_moving || vel_err_sq > 0.02 * 0.02 || ground_changed || periodic {
+                        self.send_actor_velocity(entity, target.vx, target.vy, target.vz);
+                    }
+                    (
+                        sx,
+                        sy,
+                        sz,
+                        target.vx,
+                        target.vy,
+                        target.vz,
+                        target.x,
+                        target.y,
+                        target.z,
+                        target.vx,
+                        target.vy,
+                        target.vz,
+                        0,
+                    )
+                } else {
+                    (
+                        prev.x,
+                        prev.y,
+                        prev.z,
+                        prev.vx,
+                        prev.vy,
+                        prev.vz,
+                        pred_x,
+                        pred_y,
+                        pred_z,
+                        pred_vx,
+                        pred_vy,
+                        pred_vz,
+                        prev.ticks_since_sync.saturating_add(1),
+                    )
+                }
+            } else {
+                let (sx, sy, sz) = self.send_entity_motion(
+                    false,
+                    entity,
+                    (prev.x, prev.y, prev.z, prev.yaw, prev.pitch),
+                    (target.x, target.y, target.z, target.yaw, target.pitch),
+                    target.on_ground,
+                    ground_changed,
+                );
+                if vel_diff_sq > 1e-4 || stopped_moving {
+                    self.send_actor_velocity(entity, target.vx, target.vy, target.vz);
+                }
+                (
+                    sx,
+                    sy,
+                    sz,
+                    target.vx,
+                    target.vy,
+                    target.vz,
+                    target.x,
+                    target.y,
+                    target.z,
+                    target.vx,
+                    target.vy,
+                    target.vz,
+                    0,
+                )
+            };
+
+        if Self::angle_diff(target.head_yaw, prev.head_yaw) > 0.01 {
             let id = self.pid("entity_head_rotation");
             let mut payload = wire::varint(entity);
             payload.push(wire::angle(target.head_yaw) as u8);
             self.send(id, &payload);
         }
-        if target.name_tag != prev.name_tag {
-            let id = self.pid("entity_metadata");
-            self.send(id, &modern_nametag_payload(entity, &target.name_tag));
+        if target.name_tag != prev.name_tag || target.item != prev.item {
+            if let Some(meta_payload) =
+                modern_actor_metadata_payload(entity, &target.name_tag, target.item)
+            {
+                let id = self.pid("entity_metadata");
+                self.send(id, &meta_payload);
+            }
         }
         self.seen_actors.insert(
             target.runtime_id,
             SeenActor {
                 entity,
-                x: target.x,
-                y: target.y,
-                z: target.z,
+                x: sx,
+                y: sy,
+                z: sz,
+                vx,
+                vy,
+                vz,
+                on_ground: target.on_ground,
+                sim_x,
+                sim_y,
+                sim_z,
+                sim_vx,
+                sim_vy,
+                sim_vz,
+                ticks_since_sync,
                 yaw: target.yaw,
                 pitch: target.pitch,
                 head_yaw: target.head_yaw,
                 name_tag: target.name_tag.clone(),
+                item: target.item,
             },
         );
     }
@@ -2272,7 +3094,7 @@ impl JavaSession {
         let angles = [
             wire::angle(target.pitch) as u8,
             wire::angle(target.yaw) as u8,
-            wire::angle(target.yaw) as u8,
+            wire::angle(target.head_yaw) as u8,
         ];
         if profile::spawn_velocity_is_lp_vec3(self.protocol) {
             payload.extend_from_slice(&wire::lp_vec3(0.0, 0.0, 0.0));
@@ -2569,34 +3391,84 @@ fn abilities_payload(gamemode: i32) -> Vec<u8> {
     payload
 }
 
-fn rel_move_payload(entity: i32, dx: i32, dy: i32, dz: i32) -> Vec<u8> {
+fn velocity_short(v: f64) -> i32 {
+    (v.clamp(-3.9, 3.9) * 8000.0).round() as i32
+}
+
+fn rel_move_payload(
+    protocol: i32,
+    entity: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    on_ground: bool,
+) -> Vec<u8> {
     let mut payload = wire::varint(entity);
-    for d in [dx, dy, dz] {
-        payload.extend_from_slice(&wire::short(d));
+    if profile::entity_move_uses_vec_delta(protocol) {
+        // 26.3: packProperties(onGround, stepCount=0) = onGround as bit 0, followed by VecDelta$Linear.
+        payload.extend_from_slice(&wire::varint(i32::from(on_ground)));
+        for d in [dx, dy, dz] {
+            payload.extend_from_slice(&wire::short(d));
+        }
+    } else {
+        for d in [dx, dy, dz] {
+            payload.extend_from_slice(&wire::short(d));
+        }
+        payload.extend_from_slice(&wire::boolean(on_ground));
     }
-    payload.extend_from_slice(&wire::boolean(false));
     payload
 }
 
-fn move_look_payload(entity: i32, dx: i32, dy: i32, dz: i32, yaw: f64, pitch: f64) -> Vec<u8> {
-    let mut payload = rel_move_payload(entity, dx, dy, dz);
-    // rel_move ends with on_ground; move_look inserts angles before it.
-    payload.truncate(payload.len() - 1);
-    payload.push(wire::angle(yaw) as u8);
-    payload.push(wire::angle(pitch) as u8);
-    payload.extend_from_slice(&wire::boolean(false));
-    payload
+fn move_look_payload(
+    protocol: i32,
+    entity: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    yaw: f64,
+    pitch: f64,
+    on_ground: bool,
+) -> Vec<u8> {
+    if profile::entity_move_uses_vec_delta(protocol) {
+        let mut payload = rel_move_payload(protocol, entity, dx, dy, dz, on_ground);
+        payload.push(wire::angle(yaw) as u8);
+        payload.push(wire::angle(pitch) as u8);
+        payload
+    } else {
+        let mut payload = rel_move_payload(protocol, entity, dx, dy, dz, on_ground);
+        // rel_move ends with on_ground; move_look inserts angles before it.
+        payload.truncate(payload.len() - 1);
+        payload.push(wire::angle(yaw) as u8);
+        payload.push(wire::angle(pitch) as u8);
+        payload.extend_from_slice(&wire::boolean(on_ground));
+        payload
+    }
 }
 
-fn look_payload(entity: i32, yaw: f64, pitch: f64) -> Vec<u8> {
+fn look_payload(protocol: i32, entity: i32, yaw: f64, pitch: f64, on_ground: bool) -> Vec<u8> {
     let mut payload = wire::varint(entity);
-    payload.push(wire::angle(yaw) as u8);
-    payload.push(wire::angle(pitch) as u8);
-    payload.extend_from_slice(&wire::boolean(false));
+    if profile::entity_move_uses_vec_delta(protocol) {
+        // 26.3: onGround precedes yRot and xRot.
+        payload.extend_from_slice(&wire::boolean(on_ground));
+        payload.push(wire::angle(yaw) as u8);
+        payload.push(wire::angle(pitch) as u8);
+    } else {
+        payload.push(wire::angle(yaw) as u8);
+        payload.push(wire::angle(pitch) as u8);
+        payload.extend_from_slice(&wire::boolean(on_ground));
+    }
     payload
 }
 
-fn modern_teleport_payload(entity: i32, x: f64, y: f64, z: f64, yaw: f64, pitch: f64) -> Vec<u8> {
+fn modern_teleport_payload(
+    entity: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    pitch: f64,
+    on_ground: bool,
+) -> Vec<u8> {
     let mut payload = wire::varint(entity);
     for v in [x, y, z, 0.0, 0.0, 0.0] {
         payload.extend_from_slice(&wire::double(v));
@@ -2604,7 +3476,7 @@ fn modern_teleport_payload(entity: i32, x: f64, y: f64, z: f64, yaw: f64, pitch:
     payload.extend_from_slice(&wire::float(yaw as f32));
     payload.extend_from_slice(&wire::float(pitch as f32));
     payload.extend_from_slice(&0u32.to_be_bytes());
-    payload.extend_from_slice(&wire::boolean(false));
+    payload.extend_from_slice(&wire::boolean(on_ground));
     payload
 }
 
@@ -2626,14 +3498,14 @@ fn actor_spawn_payload(protocol: i32, target: &ActorTarget, uuid: &[u8; 16]) -> 
         wire::angle(target.head_yaw) as u8,
     ];
     if profile::spawn_velocity_is_lp_vec3(protocol) {
-        payload.extend_from_slice(&wire::lp_vec3(0.0, 0.0, 0.0));
+        payload.extend_from_slice(&wire::lp_vec3(target.vx, target.vy, target.vz));
         payload.extend_from_slice(&angles);
         payload.extend_from_slice(&wire::varint(target.block_state));
     } else {
         payload.extend_from_slice(&angles);
         payload.extend_from_slice(&wire::varint(target.block_state));
-        for _ in 0..3 {
-            payload.extend_from_slice(&wire::short(0));
+        for v in [target.vx, target.vy, target.vz] {
+            payload.extend_from_slice(&wire::short(velocity_short(v)));
         }
     }
     payload
@@ -2651,22 +3523,57 @@ fn legacy_spawn_payload(entity: i32, target: &EntityTarget) -> Vec<u8> {
     payload
 }
 
-/// Modern nametag: `custom_name` (index 2, `optional_component` type 6)
-/// with the presence byte `0x01` before the anonymous NBT, plus
-/// `custom_name_visible` (3, boolean type 8). Sending type 5 (direct
-/// component) instead makes 26.1 abort with IllegalStateException.
-fn modern_nametag_payload(entity: i32, name: &str) -> Vec<u8> {
-    let mut metadata = vec![2u8];
+fn write_modern_nametag_entries(metadata: &mut Vec<u8>, name: &str) {
+    metadata.push(2);
     metadata.extend_from_slice(&wire::varint(6));
     metadata.extend_from_slice(&wire::boolean(true));
     metadata.extend_from_slice(&wire::nbt_text(name));
     metadata.push(3);
     metadata.extend_from_slice(&wire::varint(8));
     metadata.extend_from_slice(&wire::boolean(true));
+}
+
+/// Modern nametag: `custom_name` (index 2, `optional_component` type 6)
+/// with the presence byte `0x01` before the anonymous NBT, plus
+/// `custom_name_visible` (3, boolean type 8). Sending type 5 (direct
+/// component) instead makes 26.1 abort with IllegalStateException.
+fn modern_nametag_payload(entity: i32, name: &str) -> Vec<u8> {
+    let mut metadata = Vec::new();
+    write_modern_nametag_entries(&mut metadata, name);
     metadata.push(0xFF);
     let mut payload = wire::varint(entity);
     payload.extend_from_slice(&metadata);
     payload
+}
+
+/// Combined actor metadata: nametag (if non-empty) + `ItemEntity` slot stack
+/// (index 8, serializer type `7 = Slot`) so dropped items render visually.
+fn modern_actor_metadata_payload(
+    entity: i32,
+    name_tag: &str,
+    item: Option<(i32, i32)>,
+) -> Option<Vec<u8>> {
+    if name_tag.is_empty() && item.is_none() {
+        return None;
+    }
+    let mut metadata = Vec::new();
+    if !name_tag.is_empty() {
+        write_modern_nametag_entries(&mut metadata, name_tag);
+    }
+    if let Some((item_id, count)) = item {
+        if item_id > 0 && count > 0 {
+            metadata.push(8);
+            metadata.extend_from_slice(&wire::varint(7));
+            wire::write_slot_modern(&mut metadata, Some((item_id, count)));
+        }
+    }
+    if metadata.is_empty() {
+        return None;
+    }
+    metadata.push(0xFF);
+    let mut payload = wire::varint(entity);
+    payload.extend_from_slice(&metadata);
+    Some(payload)
 }
 
 /// Flags-only metadata (`entity_metadata` index 0, `byte` type 0):
@@ -2824,6 +3731,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn entity_move_packets_encode_vec_delta_on_777_and_legacy_layout_on_775() {
+        // 775 rel_entity_move: varint(id) + 3*i16 + bool(on_ground).
+        let rel775 = rel_move_payload(775, 10, 100, -200, 300, false);
+        let mut r775 = Reader::new(&rel775);
+        assert_eq!(r775.read_varint(), Some(10));
+        assert_eq!(r775.remaining(), 7);
+        assert_eq!(r775.data[r775.pos + 6], 0);
+
+        // 777 rel_entity_move: varint(id) + varint(packProperties) + VecDelta$Linear(3*i16).
+        let rel777 = rel_move_payload(777, 10, 100, -200, 300, false);
+        let mut r777 = Reader::new(&rel777);
+        assert_eq!(r777.read_varint(), Some(10));
+        assert_eq!(r777.read_varint(), Some(0));
+        assert_eq!(r777.remaining(), 6);
+        assert_eq!(&rel777[2..4], &100i16.to_be_bytes());
+        assert_eq!(&rel777[4..6], &(-200i16).to_be_bytes());
+        assert_eq!(&rel777[6..8], &300i16.to_be_bytes());
+        let rel777_ground = rel_move_payload(777, 10, 0, -10, 0, true);
+        let mut rg = Reader::new(&rel777_ground);
+        assert_eq!(rg.read_varint(), Some(10));
+        assert_eq!(rg.read_varint(), Some(1));
+
+        // 777 entity_move_look: varint(id) + varint(0) + 3*i16 + yRot + xRot.
+        let ml777 = move_look_payload(777, 10, 10, 20, 30, 90.0, 0.0, false);
+        let mut rml = Reader::new(&ml777);
+        assert_eq!(rml.read_varint(), Some(10));
+        assert_eq!(rml.read_varint(), Some(0));
+        assert_eq!(rml.remaining(), 8);
+        assert_eq!(ml777[ml777.len() - 2], wire::angle(90.0) as u8);
+        assert_eq!(ml777[ml777.len() - 1], 0);
+
+        // 775 entity_look: varint(id) + yRot + xRot + onGround;
+        // 777 entity_look: varint(id) + onGround + yRot + xRot.
+        let l775 = look_payload(775, 10, 90.0, 0.0, false);
+        assert_eq!(l775, vec![10, wire::angle(90.0) as u8, 0, 0]);
+        let l777 = look_payload(777, 10, 90.0, 0.0, false);
+        assert_eq!(l777, vec![10, 0, wire::angle(90.0) as u8, 0]);
+    }
+
     /// A falling block reaches the Java client as `falling_block` with its
     /// block state in the spawn `data` field, then moves and despawns.
     #[test]
@@ -2834,14 +3781,20 @@ mod tests {
             entity: 2_000_000,
             entity_type: crate::entity_ids::entity_type_id(775, "minecraft:falling_block")
                 .expect("falling_block id"),
+            is_item: false,
             x: 1.5,
             y: 64.0,
             z: 2.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            on_ground: false,
             yaw: 0.0,
             pitch: 0.0,
             head_yaw: 0.0,
             name_tag: String::new(),
             block_state: 12,
+            item: None,
         };
         session.sync_actors(std::slice::from_ref(&target));
         let sent = frames(&mut session);
@@ -2886,6 +3839,109 @@ mod tests {
         legacy.playing = true;
         legacy.sync_actors(std::slice::from_ref(&target));
         assert!(legacy.take_out().is_empty());
+    }
+
+    #[test]
+    fn item_entity_carries_spawn_velocity_and_settles_on_ground() {
+        // 769 uses trailing vec3i16 velocity on spawn; 777 uses lpVec3.
+        let legacy_spawn = ActorTarget {
+            runtime_id: 99,
+            entity: 2_000_099,
+            entity_type: crate::entity_ids::entity_type_id(769, "minecraft:item").unwrap(),
+            is_item: true,
+            x: 0.5,
+            y: 65.32,
+            z: 0.5,
+            vx: 0.25,
+            vy: 0.1,
+            vz: -0.1,
+            on_ground: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            head_yaw: 0.0,
+            name_tag: String::new(),
+            block_state: 0,
+            item: Some((1, 1)),
+        };
+        let payload769 = actor_spawn_payload(
+            769,
+            &legacy_spawn,
+            &wire::offline_uuid("actor/99"),
+        );
+        let tail = &payload769[payload769.len() - 6..];
+        assert_eq!(&tail[0..2], &(2000i16).to_be_bytes());
+        assert_eq!(&tail[2..4], &(800i16).to_be_bytes());
+        assert_eq!(&tail[4..6], &(-800i16).to_be_bytes());
+
+        let mut session = modern_session(777);
+        let mut target = ActorTarget {
+            entity_type: crate::entity_ids::entity_type_id(777, "minecraft:item").unwrap(),
+            ..legacy_spawn
+        };
+        session.sync_actors(std::slice::from_ref(&target));
+        let spawn_frames = frames(&mut session);
+        let spawn_id = profile::packet_id(777, "spawn_entity").unwrap();
+        let sp = spawn_frames.iter().find(|(id, _)| *id == spawn_id).unwrap();
+        // After entity varint + uuid(16) + type varint + xyz(24) sits lpVec3: non-zero is >1 byte before angles+data.
+        let mut r = Reader::new(&sp.1);
+        let _e = r.read_varint();
+        r.pos += 16;
+        let _t = r.read_varint();
+        r.pos += 24;
+        assert_ne!(sp.1[r.pos], 0x00, "non-zero spawn velocity must encode lpVec3");
+
+        // Freefall under matching 0.98 drag and -0.04 gravity: no per-tick rel_entity_move jitter.
+        let rel_id = profile::packet_id(777, "rel_entity_move").unwrap();
+        let vel_id = profile::packet_id(777, "entity_velocity").unwrap();
+        for _ in 0..4 {
+            target.vx *= 0.98;
+            target.vy = target.vy * 0.98 - 0.04;
+            target.vz *= 0.98;
+            target.x += target.vx;
+            target.y += target.vy;
+            target.z += target.vz;
+            session.sync_actors(std::slice::from_ref(&target));
+            assert!(
+                frames(&mut session).is_empty(),
+                "matching parabolic flight should not spam rel_entity_move"
+            );
+        }
+
+        // Landing on ground emits onGround=true in rel_entity_move and zeros entity_velocity.
+        target.on_ground = true;
+        target.vx = 0.0;
+        target.vy = 0.0;
+        target.vz = 0.0;
+        target.y = 65.0;
+        session.sync_actors(std::slice::from_ref(&target));
+        let settled = frames(&mut session);
+        let rel = settled
+            .iter()
+            .find(|(id, _)| *id == rel_id)
+            .expect("landing rel_entity_move");
+        let mut rr = Reader::new(&rel.1);
+        let _e = rr.read_varint();
+        assert_eq!(rr.read_varint(), Some(1), "packProperties onGround bit must be 1");
+        let vel = settled
+            .iter()
+            .find(|(id, _)| *id == vel_id)
+            .expect("landing entity_velocity(0,0,0)");
+        let mut vr = Reader::new(&vel.1);
+        let _e = vr.read_varint();
+        assert_eq!(vel.1[vr.pos..], [0x00], "zero velocity lpVec3 is 0x00");
+
+        // Resting item stays silent on following ticks.
+        session.sync_actors(std::slice::from_ref(&target));
+        assert!(frames(&mut session).is_empty());
+
+        // Sudden airborne bounce / push immediately syncs velocity and position.
+        target.on_ground = false;
+        target.vy = 0.3;
+        target.y += 0.3;
+        session.sync_actors(std::slice::from_ref(&target));
+        let bounced = frames(&mut session);
+        assert!(bounced.iter().any(|(id, _)| *id == rel_id));
+        assert!(bounced.iter().any(|(id, _)| *id == vel_id));
     }
 
     #[test]
@@ -3448,7 +4504,7 @@ mod tests {
         let mut creative = wire::short(36);
         creative.extend_from_slice(&wire::varint(1));
         creative.extend_from_slice(&wire::varint(5));
-        session.handle_creative_slot(&creative);
+        session.handle_creative_slot(&hooks, &creative);
         session.held_slot = 0;
 
         // block_place: hand, clicked position (0,0,0), face 1 (top).
@@ -3503,7 +4559,7 @@ mod tests {
         let mut creative = wire::short(36);
         creative.extend_from_slice(&wire::varint(3));
         creative.extend_from_slice(&wire::varint(5));
-        session.handle_creative_slot(&creative);
+        session.handle_creative_slot(&hooks, &creative);
         session.held_slot = 0;
 
         // block_dig: status 3 (DROP_ALL_ITEMS) then 4 (DROP_ITEM).
@@ -3566,5 +4622,238 @@ mod tests {
                 "gamemode={gamemode} status={status}"
             );
         }
+    }
+
+    #[test]
+    fn yaw_wrap_does_not_freeze_movement_or_rubberband() {
+        struct SyncHooks {
+            snapshot: std::sync::Mutex<PlayerSnapshot>,
+        }
+        impl ServerHooks for SyncHooks {
+            fn view_distance(&self) -> i32 {
+                4
+            }
+            fn spawn(&self) -> (f64, f64, f64) {
+                (0.5, 64.0, 0.5)
+            }
+            fn snapshots(&self) -> Vec<PlayerSnapshot> {
+                vec![self.snapshot.lock().unwrap().clone()]
+            }
+            fn get_snapshot(&self, name: &str) -> Option<PlayerSnapshot> {
+                let s = self.snapshot.lock().unwrap();
+                s.name.eq_ignore_ascii_case(name).then(|| s.clone())
+            }
+            fn update_virtual_position(
+                &self,
+                _name: &str,
+                x: f64,
+                y: f64,
+                z: f64,
+                yaw: f64,
+                pitch: f64,
+            ) {
+                let mut s = self.snapshot.lock().unwrap();
+                s.x = x;
+                s.y = y;
+                s.z = z;
+                s.yaw = yaw;
+                s.pitch = pitch;
+                s.head_yaw = yaw;
+            }
+        }
+
+        let hooks = SyncHooks {
+            snapshot: std::sync::Mutex::new(PlayerSnapshot {
+                name: "Steve".to_string(),
+                x: 0.5,
+                y: 64.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                head_yaw: 0.0,
+                is_sneaking: false,
+                gamemode: 0,
+                ping: 0,
+                is_virtual: true,
+            }),
+        };
+        let mut session = modern_session(775);
+        session.api_joined = true;
+        session.last_chunk = Some((0, 0));
+        session.last_sent_pos = Some([0.5, 64.0, 0.5, 0.0, 0.0]);
+        session.last_pos_update_tick = 0;
+
+        // Turn across ±180 and beyond into cumulative Java angles (-180, 190, 405, -270).
+        let pos_look_id = profile::packet_id(775, "sb_position_look").unwrap();
+        let position_id = profile::packet_id(775, "position").unwrap();
+        for (step, raw_yaw) in [-180.0f32, 190.0, 405.0, -270.0].into_iter().enumerate() {
+            let x = 0.5 + (step + 1) as f64;
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&wire::double(x));
+            payload.extend_from_slice(&wire::double(64.0));
+            payload.extend_from_slice(&wire::double(0.5));
+            payload.extend_from_slice(&wire::float(raw_yaw));
+            payload.extend_from_slice(&wire::float(0.0));
+            session.handle_modern_play(&hooks, pos_look_id, &payload);
+            // Step through ticks including `tick_count % 10 == 7` where sync_teleport runs.
+            for _ in 0..10 {
+                session.tick(&hooks, None);
+            }
+            assert!((session.x - x).abs() < 0.001, "step {step} rubberbanded");
+            assert!(
+                (hooks.snapshot.lock().unwrap().x - x).abs() < 0.001,
+                "step {step} movement frozen by false pending teleport"
+            );
+            let sent = frames(&mut session);
+            assert!(
+                !sent.iter().any(|(id, _)| *id == position_id),
+                "unexpected backwards teleport packet at yaw {raw_yaw}: {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn teleport_ignores_stale_moves_until_confirmed() {
+        struct TpHooks;
+        impl ServerHooks for TpHooks {
+            fn view_distance(&self) -> i32 {
+                4
+            }
+            fn spawn(&self) -> (f64, f64, f64) {
+                (0.5, 64.0, 0.5)
+            }
+            fn snapshots(&self) -> Vec<PlayerSnapshot> {
+                Vec::new()
+            }
+        }
+        let hooks = TpHooks;
+        let mut session = modern_session(775);
+        session.last_chunk = Some((0, 0));
+        session.teleport(&hooks, 100.5, 70.0, -50.5, Some(90.0), Some(15.0));
+        let expected_tp = session.teleport_id;
+
+        let pos_look_id = profile::packet_id(775, "sb_position_look").unwrap();
+        let mut stale = Vec::new();
+        stale.extend_from_slice(&wire::double(1.5));
+        stale.extend_from_slice(&wire::double(64.0));
+        stale.extend_from_slice(&wire::double(2.5));
+        stale.extend_from_slice(&wire::float(0.0));
+        stale.extend_from_slice(&wire::float(0.0));
+        session.handle_modern_play(&hooks, pos_look_id, &stale);
+        assert_eq!((session.x, session.y, session.z), (100.5, 70.0, -50.5));
+
+        let confirm_id = profile::packet_id(775, "teleport_confirm").unwrap();
+        session.handle_modern_play(&hooks, confirm_id, &wire::varint(expected_tp));
+        assert!(session.pending_teleport.is_none());
+
+        let mut after = Vec::new();
+        after.extend_from_slice(&wire::double(101.0));
+        after.extend_from_slice(&wire::double(70.0));
+        after.extend_from_slice(&wire::double(-50.5));
+        after.extend_from_slice(&wire::float(90.0));
+        after.extend_from_slice(&wire::float(15.0));
+        session.handle_modern_play(&hooks, pos_look_id, &after);
+        assert_eq!(session.x, 101.0);
+    }
+
+    #[test]
+    fn unloading_chunk_despawns_entity_instead_of_orphaning_client() {
+        let hooks = StubHooks { snapshots: vec![] };
+        let mut session = modern_session(775);
+        session.sent_chunks.insert((0, 0));
+        session.sent_chunks.insert((3, 0));
+        session.last_chunk = Some((0, 0));
+        let target = EntityTarget {
+            name: "Procatin0".to_string(),
+            x: 50.5,
+            y: 64.0,
+            z: 2.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            head_yaw: 90.0,
+            is_sneaking: false,
+            gamemode: 0,
+            ping: 0,
+        };
+        session.sync_entities(&hooks, std::slice::from_ref(&target));
+        let spawn = frames(&mut session);
+        // Spawn packet carries independent head_yaw (90 deg -> byte 64).
+        let spawn_id = profile::packet_id(775, "spawn_entity").unwrap();
+        let sp = spawn.iter().find(|(id, _)| *id == spawn_id).unwrap();
+        let mut r = Reader::new(&sp.1);
+        let _entity = r.read_varint();
+        r.pos += 16; // uuid
+        r.read_varint(); // type
+        r.pos += 24 + 1; // xyz + lp_vec3(0)
+        assert_eq!(r.data[r.pos + 2] as i8, wire::angle(90.0) as i8);
+
+        // Move far enough to unload chunk (3, 0): seen_entities must keep it
+        // until sync_entities emits entity_destroy.
+        session.x = -128.0;
+        session.z = 0.0;
+        session.request_chunks(&hooks);
+        assert!(session.seen_entities.contains_key("procatin0"));
+        assert!(!session.has_sent_chunk(3, 0));
+        session.sync_entities(&hooks, &[]);
+        let sent = frames(&mut session);
+        let destroy_id = profile::packet_id(775, "entity_destroy").unwrap();
+        assert!(
+            sent.iter().any(|(id, _)| *id == destroy_id),
+            "expected entity_destroy after chunk unload: {sent:?}"
+        );
+        assert!(!session.seen_entities.contains_key("procatin0"));
+    }
+
+    #[test]
+    fn bedrock_slow_moves_accumulate_without_quantization_drift() {
+        let hooks = StubHooks { snapshots: vec![] };
+        let mut session = modern_session(775);
+        let rel_id = profile::packet_id(775, "rel_entity_move").unwrap();
+        let tp_id = profile::packet_id(775, "entity_teleport").unwrap();
+        let mut target = EntityTarget {
+            name: "Procatin0".to_string(),
+            x: 10.0,
+            y: 64.0,
+            z: 10.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            head_yaw: 0.0,
+            is_sneaking: false,
+            gamemode: 0,
+            ping: 0,
+        };
+        session.sync_entities(&hooks, std::slice::from_ref(&target));
+        session.take_out();
+
+        // 4096 tiny steps of 1e-4 blocks = 0.4096 blocks total.
+        // Old code discarded every step <= 0.0001 and left the entity at 10.0!
+        for i in 1..=4096 {
+            target.x = 10.0 + (i as f64) * 0.0001;
+            session.sync_entities(&hooks, std::slice::from_ref(&target));
+        }
+        let sent = frames(&mut session);
+        let mut client_x = 10.0;
+        for (id, payload) in &sent {
+            if *id == rel_id {
+                let mut r = Reader::new(payload);
+                let _e = r.read_varint();
+                let dx = i16::from_be_bytes([r.data[r.pos], r.data[r.pos + 1]]);
+                client_x += (dx as f64) / 4096.0;
+            }
+        }
+        assert!(
+            (client_x - target.x).abs() < 1.0 / 4096.0,
+            "client_x={client_x} drifted from target.x={}",
+            target.x
+        );
+
+        // Moving exactly +8.0 on X would overflow i16::MAX (+32767); must teleport.
+        target.x += 8.0;
+        session.sync_entities(&hooks, std::slice::from_ref(&target));
+        let tp = frames(&mut session);
+        assert!(
+            tp.iter().any(|(id, _)| *id == tp_id),
+            "expected entity_teleport for 8.0-block jump: {tp:?}"
+        );
     }
 }

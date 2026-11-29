@@ -903,9 +903,99 @@ namespace pocketmine\world {
         }
     }
 
-    /** PM `pocketmine\world\WorldException`: mutación sobre terreno no generado. */
+    /** PM `WorldException`: mutación sobre terreno no generado. */
     class WorldException extends \RuntimeException
     {
+    }
+
+    /** Lightweight world storage provider descriptor (`World::getProvider()`). */
+    class WorldProvider
+    {
+        public function __construct(
+            private string $name = 'pmregion',
+            private string $path = ''
+        ) {
+        }
+
+        public function getName(): string
+        {
+            return $this->name;
+        }
+
+        public function getPath(): string
+        {
+            return $this->path;
+        }
+    }
+
+    /** PM5 `WorldCreationOptions` for `WorldManager::generateWorld()`. */
+    final class WorldCreationOptions
+    {
+        private int $seed = 0;
+        private string $generatorClass = '';
+        private string $generatorOptions = '';
+        private int $difficulty = World::DIFFICULTY_NORMAL;
+        private ?Vector3 $spawnPosition = null;
+
+        public static function create(): self
+        {
+            return new self();
+        }
+
+        public function getSeed(): int
+        {
+            return $this->seed;
+        }
+
+        public function setSeed(int $seed): self
+        {
+            $this->seed = $seed;
+            return $this;
+        }
+
+        public function getGeneratorClass(): string
+        {
+            return $this->generatorClass;
+        }
+
+        public function setGeneratorClass(string $generatorClass): self
+        {
+            $this->generatorClass = $generatorClass;
+            return $this;
+        }
+
+        public function getGeneratorOptions(): string
+        {
+            return $this->generatorOptions;
+        }
+
+        public function setGeneratorOptions(string $generatorOptions): self
+        {
+            $this->generatorOptions = $generatorOptions;
+            return $this;
+        }
+
+        public function getDifficulty(): int
+        {
+            return $this->difficulty;
+        }
+
+        public function setDifficulty(int $difficulty): self
+        {
+            $this->difficulty = $difficulty;
+            return $this;
+        }
+
+        public function getSpawnPosition(): ?Vector3
+        {
+            return $this->spawnPosition;
+        }
+
+        public function setSpawnPosition(Vector3 $spawnPosition): self
+        {
+            $this->spawnPosition = $spawnPosition;
+            return $this;
+        }
     }
 
     class World
@@ -934,7 +1024,22 @@ namespace pocketmine\world {
         public const DIFFICULTY_NORMAL = 2;
         public const DIFFICULTY_HARD = 3;
 
+        // PM5: constantes de empaquetado Morton usadas por blockHash()/getBlockXYZ().
+        private const MORTON3D_BIT_SIZE = 21;
+        private const BLOCKHASH_Y_BITS = 9;
+        private const BLOCKHASH_Y_PADDING = 64; //size (in blocks) of padding after both boundaries of the Y axis
+        private const BLOCKHASH_Y_OFFSET = self::BLOCKHASH_Y_PADDING - self::Y_MIN;
+        private const BLOCKHASH_Y_MASK = (1 << self::BLOCKHASH_Y_BITS) - 1;
+        private const BLOCKHASH_XZ_MASK = (1 << self::MORTON3D_BIT_SIZE) - 1;
+        private const BLOCKHASH_XZ_EXTRA_BITS = (self::MORTON3D_BIT_SIZE - self::BLOCKHASH_Y_BITS) >> 1;
+        private const BLOCKHASH_XZ_EXTRA_MASK = (1 << self::BLOCKHASH_XZ_EXTRA_BITS) - 1;
+        private const BLOCKHASH_XZ_SIGN_SHIFT = 64 - self::MORTON3D_BIT_SIZE - self::BLOCKHASH_XZ_EXTRA_BITS;
+        private const BLOCKHASH_X_SHIFT = self::BLOCKHASH_Y_BITS;
+        private const BLOCKHASH_Z_SHIFT = self::BLOCKHASH_X_SHIFT + self::BLOCKHASH_XZ_EXTRA_BITS;
+
         private Position $spawn;
+        private string $displayName;
+        private bool $loaded = true;
         private int $difficulty = 2;
         private int $seed = 12345678;
         private int $tickCount = 0;
@@ -943,11 +1048,27 @@ namespace pocketmine\world {
         private float $tickRateTime = 0.0;
         private bool $autoSave = true;
 
+        /**
+         * PM5 inicializa este valor desde `chunk-ticking.tick-radius` (4 por
+         * defecto, limitado por la view distance). El puente no tiene config
+         * de servidor, así que conserva el valor por defecto de PM5.
+         */
+        private int $chunkTickRadius = 4;
+
+        /** @var array<int, true> stateId => dummy (PM `World::$randomTickBlocks`) */
+        private array $randomTickBlocks = [];
+
+        /** @var array<int, int> blockHash => handle id (PM `World::$serverSoundHandleIdMap`) */
+        private array $serverSoundHandleIdMap = [];
+
+        private static int $nextSoundHandleId = 0;
+
         public function __construct(
             private string $name = 'world',
             ?Position $spawn = null,
             private int $time = 6000
         ) {
+            $this->displayName = $name;
             $this->spawn = $spawn ?? new Position(0.0, 64.0, 0.0, $this->name);
         }
 
@@ -963,17 +1084,59 @@ namespace pocketmine\world {
 
         public function getDisplayName(): string
         {
-            return $this->name;
+            return $this->displayName;
         }
 
         public function setDisplayName(string $name): void
         {
-            $this->name = $name;
+            $this->displayName = $name;
         }
 
         public function isLoaded(): bool
         {
-            return true;
+            return $this->loaded;
+        }
+
+        /** @internal */
+        public function setLoaded(bool $loaded): void
+        {
+            $this->loaded = $loaded;
+        }
+
+        /** @internal Hydrates local mirrors from a `world.info`/`world.list` payload. */
+        public function syncFromHostInfo(array $info): void
+        {
+            if (isset($info['display_name']) && is_string($info['display_name']) && $info['display_name'] !== '') {
+                $this->displayName = $info['display_name'];
+            }
+            $spawn = $info['spawn'] ?? null;
+            if (is_array($spawn)) {
+                if (isset($spawn['x'], $spawn['y'], $spawn['z'])) {
+                    $this->spawn = new Position((float)$spawn['x'], (float)$spawn['y'], (float)$spawn['z'], $this->name);
+                } elseif (array_is_list($spawn) && count($spawn) >= 3) {
+                    $this->spawn = new Position((float)$spawn[0], (float)$spawn[1], (float)$spawn[2], $this->name);
+                }
+            } elseif (isset($info['x'], $info['y'], $info['z'])) {
+                $this->spawn = new Position((float)$info['x'], (float)$info['y'], (float)$info['z'], $this->name);
+            }
+            if (isset($info['time']) && is_numeric($info['time'])) {
+                $this->time = (int)$info['time'];
+            }
+            if (isset($info['running']) || isset($info['time_running'])) {
+                $this->timeRunning = (bool)($info['running'] ?? $info['time_running']);
+            }
+            if (isset($info['difficulty']) && is_numeric($info['difficulty'])) {
+                $this->difficulty = max(0, min(3, (int)$info['difficulty']));
+            }
+            if (isset($info['seed']) && is_numeric($info['seed'])) {
+                $this->seed = (int)$info['seed'];
+            }
+            if (isset($info['auto_save']) || isset($info['autosave'])) {
+                $this->autoSave = (bool)($info['auto_save'] ?? $info['autosave']);
+            }
+            if (isset($info['loaded'])) {
+                $this->loaded = (bool)$info['loaded'];
+            }
         }
 
         public function getId(): int
@@ -1269,7 +1432,7 @@ namespace pocketmine\world {
                 $entities[$player->getId()] = $player;
             }
             if (class_exists(Bridge::class) && Bridge::isActive()) {
-                $snapshot = Bridge::hostCall('entity.list', []);
+                $snapshot = Bridge::hostCall('entity.list', ['world' => $this->name]);
                 foreach (is_array($snapshot['entities'] ?? null) ? $snapshot['entities'] : [] as $data) {
                     if (!is_array($data) || !isset($data['type'])) {
                         continue;
@@ -1387,9 +1550,9 @@ namespace pocketmine\world {
         }
 
         /** @param \pocketmine\math\AxisAlignedBB $bb */
-        private static function aabbPayload(\pocketmine\math\AxisAlignedBB $bb): array
+        private function aabbPayload(\pocketmine\math\AxisAlignedBB $bb): array
         {
-            return [
+            $payload = [
                 'min_x' => $bb->minX,
                 'min_y' => $bb->minY,
                 'min_z' => $bb->minZ,
@@ -1397,6 +1560,10 @@ namespace pocketmine\world {
                 'max_y' => $bb->maxY,
                 'max_z' => $bb->maxZ,
             ];
+            if ($this->name !== 'world') {
+                $payload['world'] = $this->name;
+            }
+            return $payload;
         }
 
         /**
@@ -1411,7 +1578,7 @@ namespace pocketmine\world {
             $boxes = [];
             $result = \pocketmine\runtime\Bridge::hostCall(
                 'world.collision_boxes',
-                self::aabbPayload($bb)
+                $this->aabbPayload($bb)
             );
             foreach ((array)($result['boxes'] ?? []) as $box) {
                 $boxes[] = new \pocketmine\math\AxisAlignedBB(
@@ -1438,7 +1605,7 @@ namespace pocketmine\world {
             $blocks = [];
             $result = \pocketmine\runtime\Bridge::hostCall(
                 'world.collision_blocks',
-                self::aabbPayload($bb)
+                $this->aabbPayload($bb)
             );
             foreach ((array)($result['blocks'] ?? []) as $entry) {
                 $blocks[] = Block::fromStateId(
@@ -1607,6 +1774,47 @@ namespace pocketmine\world {
         }
 
         /**
+         * PM `World::getNextSoundHandleId()`: asigna un id incremental al
+         * bloque que contiene `$pos` y lo registra en el mapa local.
+         *
+         * DEGRADACION: el core no implementa sonidos en bucle, así que este
+         * mapa solo sirve para que los plugins que gestionan handles por
+         * posición obtengan ids coherentes; no se envía ningún paquete.
+         *
+         * @internal Este método pertenece a NetworkSession en PM5.
+         */
+        public function getNextSoundHandleId(Vector3 $pos): int
+        {
+            $key = self::blockHash($pos->getFloorX(), $pos->getFloorY(), $pos->getFloorZ());
+            $selectedId = self::$nextSoundHandleId++;
+            $this->serverSoundHandleIdMap[$key] = $selectedId;
+            return $selectedId;
+        }
+
+        /**
+         * PM `World::getSoundHandleId()`: handle asignado a la posición, o
+         * `null` si no hay ninguno. Mismo límite que `getNextSoundHandleId()`.
+         *
+         * @internal
+         */
+        public function getSoundHandleId(Vector3 $pos): ?int
+        {
+            $key = self::blockHash($pos->getFloorX(), $pos->getFloorY(), $pos->getFloorZ());
+            return $this->serverSoundHandleIdMap[$key] ?? null;
+        }
+
+        /**
+         * PM `World::removeSoundHandleId()`: olvida el handle de la posición.
+         *
+         * @internal
+         */
+        public function removeSoundHandleId(Vector3 $pos): void
+        {
+            $key = self::blockHash($pos->getFloorX(), $pos->getFloorY(), $pos->getFloorZ());
+            unset($this->serverSoundHandleIdMap[$key]);
+        }
+
+        /**
          * PM `World::doTick()` / tick del mundo: avanza el contador local y
          * mantiene el tiempo vía host (`world.tick` si existe, si no no-op).
          * No rompe `getTime`/`setTime` (ya implementados vía host).
@@ -1693,7 +1901,17 @@ namespace pocketmine\world {
             if ($subchunks <= 0) {
                 $subchunks = 24;
             }
-            $chunk = new \pocketmine\world\format\Chunk($payload, $subchunks, $chunkX, $chunkZ);
+            $populated = array_key_exists('populated', $result) ? (bool)$result['populated'] : true;
+            $chunk = new \pocketmine\world\format\Chunk(
+                $payload,
+                $subchunks,
+                $chunkX,
+                $chunkZ,
+                $this->name,
+                $chunkX,
+                $chunkZ,
+                $populated
+            );
             $this->chunks[$chunkX . ':' . $chunkZ] = $chunk;
             return $chunk;
         }
@@ -1704,10 +1922,175 @@ namespace pocketmine\world {
             return isset($this->chunks[$x . ':' . $z]);
         }
 
-        /** PM `World::chunkHash()`: hash estable de coordenadas de columna. */
+        /** PM `World::chunkHash()`: hash Morton 2D de coordenadas de columna. */
         public static function chunkHash(int $x, int $z): int
         {
-            return (($x & 0xFFFFFFFF) << 32) | ($z & 0xFFFFFFFF);
+            return morton2d_encode($x, $z);
+        }
+
+        /**
+         * PM `World::blockHash()`: empaqueta una posición absoluta de bloque
+         * con el layout Morton de PM5 (21 bits por eje, Y reducida a 9 bits).
+         *
+         * Lanza `\InvalidArgumentException` si `$y` sale del rango
+         * [-128, 383], igual que PM5.
+         *
+         * @phpstan-return BlockPosHash
+         */
+        public static function blockHash(int $x, int $y, int $z): int
+        {
+            $shiftedY = $y + self::BLOCKHASH_Y_OFFSET;
+            if (($shiftedY & (~0 << self::BLOCKHASH_Y_BITS)) !== 0) {
+                throw new \InvalidArgumentException("Y coordinate $y is out of range!");
+            }
+            //morton3d gives us 21 bits on each axis, but the Y axis only requires 9
+            //so we use the extra space on Y (12 bits) and add 6 extra bits from X and Z instead.
+            //if we ever need more space for Y (e.g. due to expansion), take bits from X/Z to compensate.
+            return morton3d_encode(
+                $x & self::BLOCKHASH_XZ_MASK,
+                ($shiftedY /* & self::BLOCKHASH_Y_MASK */) |
+                    ((($x >> self::MORTON3D_BIT_SIZE) & self::BLOCKHASH_XZ_EXTRA_MASK) << self::BLOCKHASH_X_SHIFT) |
+                    ((($z >> self::MORTON3D_BIT_SIZE) & self::BLOCKHASH_XZ_EXTRA_MASK) << self::BLOCKHASH_Z_SHIFT),
+                $z & self::BLOCKHASH_XZ_MASK
+            );
+        }
+
+        /**
+         * PM `World::chunkBlockHash()`: índice relativo a la base del chunk.
+         *
+         * @phpstan-return ChunkBlockPosHash
+         */
+        public static function chunkBlockHash(int $x, int $y, int $z): int
+        {
+            return morton3d_encode($x, $y, $z);
+        }
+
+        /**
+         * PM `World::getBlockXYZ()`: deshace `blockHash()` en sus coordenadas
+         * absolutas. Los parámetros se pasan por referencia, como en PM5.
+         *
+         * @phpstan-param BlockPosHash $hash
+         * @phpstan-param-out int      $x
+         * @phpstan-param-out int      $y
+         * @phpstan-param-out int      $z
+         */
+        public static function getBlockXYZ(int $hash, ?int &$x, ?int &$y, ?int &$z): void
+        {
+            [$baseX, $baseY, $baseZ] = morton3d_decode($hash);
+
+            $extraX = ((($baseY >> self::BLOCKHASH_X_SHIFT) & self::BLOCKHASH_XZ_EXTRA_MASK) << self::MORTON3D_BIT_SIZE);
+            $extraZ = ((($baseY >> self::BLOCKHASH_Z_SHIFT) & self::BLOCKHASH_XZ_EXTRA_MASK) << self::MORTON3D_BIT_SIZE);
+
+            $x = (($baseX & self::BLOCKHASH_XZ_MASK) | $extraX) << self::BLOCKHASH_XZ_SIGN_SHIFT >> self::BLOCKHASH_XZ_SIGN_SHIFT;
+            $y = ($baseY & self::BLOCKHASH_Y_MASK) - self::BLOCKHASH_Y_OFFSET;
+            $z = (($baseZ & self::BLOCKHASH_XZ_MASK) | $extraZ) << self::BLOCKHASH_XZ_SIGN_SHIFT >> self::BLOCKHASH_XZ_SIGN_SHIFT;
+        }
+
+        /**
+         * PM `World::getXZ()`: deshace `chunkHash()` en X/Z. Por referencia,
+         * como en PM5.
+         *
+         * @phpstan-param ChunkPosHash $hash
+         * @phpstan-param-out int      $x
+         * @phpstan-param-out int      $z
+         */
+        public static function getXZ(int $hash, ?int &$x, ?int &$z): void
+        {
+            [$x, $z] = morton2d_decode($hash);
+        }
+
+        /** PM `World::getDifficultyFromString()`: `-1` si el texto no es válido. */
+        public static function getDifficultyFromString(string $str): int
+        {
+            switch (strtolower(trim($str))) {
+                case "0":
+                case "peaceful":
+                case "p":
+                    return self::DIFFICULTY_PEACEFUL;
+
+                case "1":
+                case "easy":
+                case "e":
+                    return self::DIFFICULTY_EASY;
+
+                case "2":
+                case "normal":
+                case "n":
+                    return self::DIFFICULTY_NORMAL;
+
+                case "3":
+                case "hard":
+                case "h":
+                    return self::DIFFICULTY_HARD;
+            }
+
+            return -1;
+        }
+
+        /**
+         * PM `World::getChunkTickRadius()`: radio de chunks tickeados por
+         * jugador ("simulation distance").
+         *
+         * DEGRADACION: el core tiene un tick fijo y no recalcula el radio por
+         * jugador, así que este valor solo es informativo para plugins.
+         */
+        public function getChunkTickRadius(): int
+        {
+            return $this->chunkTickRadius;
+        }
+
+        /**
+         * PM `World::setChunkTickRadius()`: guarda el radio.
+         *
+         * DEGRADACION: el tick del core es fijo, así que no recalcula la
+         * simulación por jugador; el valor solo queda accesible vía
+         * `getChunkTickRadius()`.
+         */
+        public function setChunkTickRadius(int $radius): void
+        {
+            $this->chunkTickRadius = $radius;
+        }
+
+        /**
+         * PM `World::getRandomTickedBlocks()`: mapa stateId => dummy de los
+         * bloques marcados para random tick.
+         *
+         * DEGRADACION: PM5 lo inicializa desde
+         * `chunk-ticking.disable-block-ticking`; el puente no tiene config de
+         * servidor ni registro de estados, así que arranca vacío y solo
+         * refleja las altas/bajas de plugins. El random tick real lo decide el
+         * core por tipo de bloque y este array no lo altera.
+         *
+         * @return array<int, true>
+         */
+        public function getRandomTickedBlocks(): array
+        {
+            return $this->randomTickBlocks;
+        }
+
+        /**
+         * PM `World::addRandomTickedBlock()`: registra el stateId.
+         *
+         * DEGRADACION: registro local sin efecto en el random tick del core
+         * (ver `getRandomTickedBlocks()`).
+         */
+        public function addRandomTickedBlock(Block $block): void
+        {
+            if ($block instanceof \pocketmine\block\UnknownBlock) {
+                throw new \InvalidArgumentException("Cannot do random-tick on unknown block");
+            }
+            $this->randomTickBlocks[$block->getStateId()] = true;
+        }
+
+        /**
+         * PM `World::removeRandomTickedBlock()`: desregistra el stateId.
+         *
+         * DEGRADACION: registro local sin efecto en el random tick del core
+         * (ver `getRandomTickedBlocks()`).
+         */
+        public function removeRandomTickedBlock(Block $block): void
+        {
+            unset($this->randomTickBlocks[$block->getStateId()]);
         }
 
         /**
@@ -1730,10 +2113,21 @@ namespace pocketmine\world {
             return $result;
         }
 
-        /** PM `World::isChunkGenerated()`: la generación es bajo demanda. */
+        /** PM `World::isChunkGenerated()`: consulta el estado cálido en el host sin forzar generación. */
         public function isChunkGenerated(int $x, int $z): bool
         {
-            return $this->getChunk($x, $z) !== null;
+            if (isset($this->chunks[$x . ':' . $z])) {
+                return true;
+            }
+            if (!class_exists(\pocketmine\runtime\Bridge::class) || !\pocketmine\runtime\Bridge::isActive()) {
+                return false;
+            }
+            $result = \pocketmine\runtime\Bridge::hostCall('world.is_chunk_generated', [
+                'world' => $this->name,
+                'chunk_x' => $x,
+                'chunk_z' => $z,
+            ]);
+            return is_array($result) && (bool)($result['generated'] ?? false);
         }
 
         public function isChunkPopulated(int $x, int $z): bool
@@ -1752,9 +2146,24 @@ namespace pocketmine\world {
             return $this->getChunk($x, $z);
         }
 
-        /** PM `World::unloadChunk()`: descarta la copia de PHP. */
+        /** PM `World::unloadChunk()`: descarta la copia de PHP y notifica al host. */
         public function unloadChunk(int $x, int $z, bool $safe = true, bool $trySave = true): bool
         {
+            if ($safe && $this->isChunkInUse($x, $z)) {
+                return false;
+            }
+            if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
+                $result = \pocketmine\runtime\Bridge::hostCall('world.unload_chunk', [
+                    'world' => $this->name,
+                    'x' => $x,
+                    'z' => $z,
+                    'safe' => $safe,
+                    'try_save' => $trySave,
+                ]);
+                if ($result === false || (is_array($result) && isset($result['ok']) && !$result['ok'])) {
+                    return false;
+                }
+            }
             unset($this->chunks[$x . ':' . $z]);
             return true;
         }
@@ -1858,10 +2267,39 @@ namespace pocketmine\world {
             return $nearest;
         }
 
-        /** PM `World::getTileAt()`: block entities sin portar (§4.17). */
+        /**
+         * PM `World::getTileAt()`: consulta `world.get_tile` cuando el host
+         * está activo y construye el `Tile` vía `TileFactory` si existe.
+         */
         public function getTileAt(int $x, int $y, int $z): ?object
         {
-            return null;
+            if (!class_exists(Bridge::class) || !Bridge::isActive()) {
+                return null;
+            }
+            $result = Bridge::hostCall('world.get_tile', [
+                'world' => $this->name,
+                'x' => $x,
+                'y' => $y,
+                'z' => $z,
+            ]);
+            if (!is_array($result) || ($result['found'] ?? true) === false) {
+                return null;
+            }
+            if (
+                !class_exists(\pocketmine\block\tile\TileFactory::class)
+                || !class_exists(\pocketmine\nbt\tag\CompoundTag::class)
+            ) {
+                return null;
+            }
+            $nbt = self::decodeTileNbt($result, $x, $y, $z);
+            if ($nbt === null) {
+                return null;
+            }
+            try {
+                return \pocketmine\block\tile\TileFactory::getInstance()->createFromData($this, $nbt);
+            } catch (\Throwable) {
+                return null;
+            }
         }
 
         public function getTile(Vector3 $pos): ?object
@@ -1875,16 +2313,159 @@ namespace pocketmine\world {
             return [];
         }
 
+        private static function decodeTileNbt(array $result, int $x, int $y, int $z): ?\pocketmine\nbt\tag\CompoundTag
+        {
+            $rawNbt = $result['nbt_base64'] ?? $result['nbt_hex'] ?? $result['nbt'] ?? null;
+            if (is_string($rawNbt) && $rawNbt !== '') {
+                $bin = null;
+                if (isset($result['nbt_base64'])) {
+                    $decoded = base64_decode($rawNbt, true);
+                    $bin = $decoded !== false ? $decoded : null;
+                } elseif (isset($result['nbt_hex'])) {
+                    $decoded = @hex2bin($rawNbt);
+                    $bin = $decoded !== false ? $decoded : null;
+                } else {
+                    $decoded = @hex2bin($rawNbt);
+                    $bin = $decoded !== false ? $decoded : (base64_decode($rawNbt, true) ?: $rawNbt);
+                }
+                if (is_string($bin) && $bin !== '') {
+                    foreach ([
+                        \pocketmine\nbt\LittleEndianNbtSerializer::class,
+                        \pocketmine\nbt\BigEndianNbtSerializer::class,
+                    ] as $serializerClass) {
+                        if (!class_exists($serializerClass)) {
+                            continue;
+                        }
+                        try {
+                            $tag = (new $serializerClass())->read($bin)->getTag();
+                            if ($tag instanceof \pocketmine\nbt\tag\CompoundTag) {
+                                return $tag;
+                            }
+                        } catch (\Throwable) {
+                            // Try next endianness.
+                        }
+                    }
+                }
+            }
+
+            $tileData = is_array($result['tile'] ?? null) ? $result['tile'] : $result;
+            $id = $tileData['id'] ?? $tileData['type'] ?? null;
+            if (!is_string($id) || $id === '') {
+                return null;
+            }
+            $nbt = self::arrayToCompoundTag($tileData);
+            $nbt->setString(\pocketmine\block\tile\Tile::TAG_ID, $id);
+            if (!$nbt->hasTag(\pocketmine\block\tile\Tile::TAG_X)) {
+                $nbt->setInt(\pocketmine\block\tile\Tile::TAG_X, $x);
+            }
+            if (!$nbt->hasTag(\pocketmine\block\tile\Tile::TAG_Y)) {
+                $nbt->setInt(\pocketmine\block\tile\Tile::TAG_Y, $y);
+            }
+            if (!$nbt->hasTag(\pocketmine\block\tile\Tile::TAG_Z)) {
+                $nbt->setInt(\pocketmine\block\tile\Tile::TAG_Z, $z);
+            }
+            return $nbt;
+        }
+
+        private static function arrayToCompoundTag(array $data): \pocketmine\nbt\tag\CompoundTag
+        {
+            $compound = \pocketmine\nbt\tag\CompoundTag::create();
+            foreach ($data as $key => $value) {
+                $tag = self::valueToNbtTag($value);
+                if ($tag !== null) {
+                    $compound->setTag((string)$key, $tag);
+                }
+            }
+            return $compound;
+        }
+
+        private static function valueToNbtTag(mixed $value): ?\pocketmine\nbt\tag\Tag
+        {
+            if (is_bool($value)) {
+                return new \pocketmine\nbt\tag\ByteTag($value ? 1 : 0);
+            }
+            if (is_int($value)) {
+                return new \pocketmine\nbt\tag\IntTag($value);
+            }
+            if (is_float($value)) {
+                return new \pocketmine\nbt\tag\DoubleTag($value);
+            }
+            if (is_string($value)) {
+                return new \pocketmine\nbt\tag\StringTag($value);
+            }
+            if (is_array($value)) {
+                if ($value === [] || !array_is_list($value)) {
+                    return self::arrayToCompoundTag($value);
+                }
+                $items = [];
+                $firstType = null;
+                foreach ($value as $item) {
+                    $tag = self::valueToNbtTag($item);
+                    if ($tag === null) {
+                        continue;
+                    }
+                    if ($firstType === null) {
+                        $firstType = $tag->getType();
+                    } elseif ($tag->getType() !== $firstType) {
+                        return null;
+                    }
+                    $items[] = $tag;
+                }
+                return new \pocketmine\nbt\tag\ListTag($items, $firstType ?? \pocketmine\nbt\NBT::TAG_End);
+            }
+            return null;
+        }
+
+        public function getProvider(): WorldProvider
+        {
+            $name = 'pmregion';
+            $path = '';
+            if (class_exists(\pocketmine\Server::class, false)) {
+                try {
+                    $path = \pocketmine\Server::getInstance()->getWorldPath() . $this->name . DIRECTORY_SEPARATOR;
+                } catch (\Throwable) {
+                    $path = 'worlds' . DIRECTORY_SEPARATOR . $this->name . DIRECTORY_SEPARATOR;
+                }
+            } else {
+                $path = 'worlds' . DIRECTORY_SEPARATOR . $this->name . DIRECTORY_SEPARATOR;
+            }
+            if (class_exists(Bridge::class) && Bridge::isActive()) {
+                $result = Bridge::hostCall('world.get_provider', ['world' => $this->name]);
+                if (is_array($result)) {
+                    $rawName = $result['name'] ?? $result['provider'] ?? null;
+                    if (is_string($rawName) && $rawName !== '') {
+                        $name = $rawName;
+                    }
+                    if (isset($result['path']) && is_string($result['path']) && $result['path'] !== '') {
+                        $path = $result['path'];
+                    }
+                } elseif (is_string($result) && $result !== '') {
+                    $name = $result;
+                }
+            }
+            return new WorldProvider($name, $path);
+        }
+
+        public function getProviderName(): string
+        {
+            return $this->getProvider()->getName();
+        }
+
         /** PM `World::getAutoSave()` (espejo del host). */
         public function getAutoSave(): bool
         {
             if (class_exists(Bridge::class) && Bridge::isActive()) {
-                $result = Bridge::hostCall('world.get_auto_save', ['world' => $this->name]);
-                if (is_array($result) && isset($result['auto_save'])) {
-                    return (bool) $result['auto_save'];
-                }
-                if (is_bool($result)) {
-                    return $result;
+                foreach (['world.get_auto_save', 'world.get_autosave'] as $method) {
+                    $result = Bridge::hostCall($method, ['world' => $this->name]);
+                    if (is_array($result) && (isset($result['auto_save']) || isset($result['autosave']))) {
+                        return (bool)($result['auto_save'] ?? $result['autosave']);
+                    }
+                    if (is_bool($result)) {
+                        return $result;
+                    }
+                    if ($result !== null && !is_array($result)) {
+                        break;
+                    }
                 }
             }
             return $this->autoSave;
@@ -1894,7 +2475,10 @@ namespace pocketmine\world {
         {
             $this->autoSave = $value;
             if (class_exists(Bridge::class) && Bridge::isActive()) {
-                Bridge::hostCall('world.set_auto_save', ['world' => $this->name, 'auto_save' => $value]);
+                $params = ['world' => $this->name, 'auto_save' => $value, 'autosave' => $value];
+                if (Bridge::hostCall('world.set_auto_save', $params) === null) {
+                    Bridge::hostCall('world.set_autosave', $params);
+                }
             }
         }
 
@@ -2056,10 +2640,13 @@ namespace pocketmine\world {
          * `world.save` when the host implements it, otherwise reports the
          * local write as done.
          */
-        public function save(): bool
+        public function save(bool $force = false): bool
         {
             if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                $result = \pocketmine\runtime\Bridge::hostCall('world.save', ['world' => $this->name]);
+                $result = \pocketmine\runtime\Bridge::hostCall('world.save', [
+                    'world' => $this->name,
+                    'force' => $force,
+                ]);
                 if (is_array($result) && isset($result['ok'])) {
                     return (bool)$result['ok'];
                 }
@@ -2082,53 +2669,126 @@ namespace pocketmine\world {
         /** @var array<string, World> */
         private array $worlds = [];
 
+        /** @var array<string, bool> */
+        private array $generatedWorlds = [];
+
         private string $defaultWorldName = 'world';
+        private bool $hostListUnsupported = false;
+        private bool $autoSave = true;
+        /** PM `WorldManager::TICKS_PER_AUTOSAVE` (300s * 20 tps). */
+        private int $autoSaveInterval = 6000;
+        private int $autoSaveTicker = 0;
 
         public function __construct()
         {
             $this->getOrCreate($this->defaultWorldName);
         }
 
-        private function getOrCreate(string $name): World
+        private function syncWithHost(): void
         {
-            $key = strtolower($name);
-            if (!isset($this->worlds[$key])) {
-                $spawn = ['x' => 0.0, 'y' => 64.0, 'z' => 0.0];
-                // Host calls are only safe while serving a request; during
-                // bootstrap the bridge is not listening yet.
-                if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                    $result = \pocketmine\runtime\Bridge::hostCall('world.get_spawn', ['world' => $name]);
-                    if (is_array($result)) {
-                        $spawn = [
-                            'x' => (float)($result['x'] ?? 0.0),
-                            'y' => (float)($result['y'] ?? 64.0),
-                            'z' => (float)($result['z'] ?? 0.0),
-                        ];
+            if (
+                $this->hostListUnsupported
+                || !class_exists(\pocketmine\runtime\Bridge::class)
+                || !\pocketmine\runtime\Bridge::isActive()
+            ) {
+                return;
+            }
+            $result = \pocketmine\runtime\Bridge::hostCall('world.list', []);
+            if ($result === null) {
+                $this->hostListUnsupported = true;
+                return;
+            }
+            if (!is_array($result)) {
+                return;
+            }
+            $list = is_array($result['worlds'] ?? null)
+                ? $result['worlds']
+                : (array_is_list($result) ? $result : null);
+            if (!is_array($list)) {
+                return;
+            }
+            $default = $result['default'] ?? $result['default_world'] ?? null;
+            if (is_string($default) && $default !== '') {
+                $this->defaultWorldName = $default;
+            }
+
+            $synced = [];
+            foreach ($list as $entry) {
+                $folder = is_array($entry)
+                    ? (string)($entry['folder'] ?? $entry['name'] ?? '')
+                    : (string)$entry;
+                if ($folder === '') {
+                    continue;
+                }
+                $key = strtolower($folder);
+                $this->generatedWorlds[$key] = true;
+                $info = is_array($entry) ? $entry : [];
+                if (isset($this->worlds[$key])) {
+                    $world = $this->worlds[$key];
+                    $world->setLoaded(true);
+                    if ($info !== []) {
+                        $world->syncFromHostInfo($info);
+                    }
+                } else {
+                    $world = $this->hydrateWorld($folder, $info);
+                }
+                $synced[$key] = $world;
+            }
+
+            foreach ($this->worlds as $key => $existing) {
+                if (!isset($synced[$key])) {
+                    $existing->setLoaded(false);
+                }
+            }
+            $this->worlds = $synced;
+        }
+
+        private function hydrateWorld(string $name, array $info = []): World
+        {
+            if (
+                (!isset($info['spawn']) && !isset($info['x']) && !isset($info['seed']))
+                && class_exists(\pocketmine\runtime\Bridge::class)
+                && \pocketmine\runtime\Bridge::isActive()
+            ) {
+                $remote = \pocketmine\runtime\Bridge::hostCall('world.info', ['world' => $name]);
+                if (is_array($remote)) {
+                    $info = array_merge($info, $remote);
+                } else {
+                    $spawnResult = \pocketmine\runtime\Bridge::hostCall('world.get_spawn', ['world' => $name]);
+                    if (is_array($spawnResult)) {
+                        $info = array_merge($info, $spawnResult);
                     }
                 }
-                $this->worlds[$key] = new World(
-                    $name,
-                    new Position($spawn['x'], $spawn['y'], $spawn['z'], $name)
-                );
             }
+            $world = new World($name);
+            if ($info !== []) {
+                $world->syncFromHostInfo($info);
+            }
+            return $world;
+        }
+
+        private function getOrCreate(string $name, array $info = []): World
+        {
+            $key = strtolower($name);
+            $this->generatedWorlds[$key] = true;
+            if (!isset($this->worlds[$key])) {
+                $this->worlds[$key] = $this->hydrateWorld($name, $info);
+            } elseif ($info !== []) {
+                $this->worlds[$key]->syncFromHostInfo($info);
+            }
+            $this->worlds[$key]->setLoaded(true);
             return $this->worlds[$key];
         }
 
-        /**
-         * Single-world divergence (documentada):
-         * `WorldState` es único (ver `world_state.rs`); todos los nombres
-         * comparten el mismo generador/ediciones. `getOrCreate()` NO se usa
-         * en getters: `getWorldByName()` devuelve el mundo cargado o, en
-         * modo single-world, el mundo por defecto (sin crear un `World`
-         * fantasma nuevo). `isWorldLoaded()` dice la verdad.
-         */
         public function getDefaultWorld(): World
         {
-            return $this->getOrCreate($this->defaultWorldName);
+            $this->syncWithHost();
+            return $this->worlds[strtolower($this->defaultWorldName)] ?? $this->getOrCreate($this->defaultWorldName);
         }
 
         public function getDefaultWorldName(): string
         {
+            $this->syncWithHost();
             return $this->defaultWorldName;
         }
 
@@ -2140,6 +2800,7 @@ namespace pocketmine\world {
          */
         public function getWorld(int $worldId): ?World
         {
+            $this->syncWithHost();
             foreach ($this->worlds as $world) {
                 if ($world->getId() === $worldId) {
                     return $world;
@@ -2150,31 +2811,39 @@ namespace pocketmine\world {
 
         public function getWorldByName(string $name): ?World
         {
-            $key = strtolower($name);
-            if (isset($this->worlds[$key])) {
-                return $this->worlds[$key];
-            }
-            // Single-world: nombre desconocido => mundo por defecto
-            // (sin fantasma nuevo). Ver doc del bloque.
-            return $this->getDefaultWorld();
+            $this->syncWithHost();
+            return $this->worlds[strtolower($name)] ?? null;
         }
 
         /** @return array<string, World> */
         public function getWorlds(): array
         {
+            $this->syncWithHost();
             return $this->worlds;
         }
 
         public function isWorldLoaded(string $name): bool
         {
-            $key = strtolower($name);
-            return isset($this->worlds[$key]) || $key === strtolower($this->defaultWorldName);
+            $this->syncWithHost();
+            return isset($this->worlds[strtolower($name)]);
         }
 
-        /** PM `WorldManager::isWorldGenerated()`: single-world, solo existe el default. */
+        /** PM `WorldManager::isWorldGenerated()`. */
         public function isWorldGenerated(string $name): bool
         {
-            return $this->isWorldLoaded($name);
+            if ($this->isWorldLoaded($name)) {
+                return true;
+            }
+            if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
+                $result = \pocketmine\runtime\Bridge::hostCall('world.is_generated', ['world' => $name]);
+                if (is_bool($result)) {
+                    return $result;
+                }
+                if (is_array($result) && (isset($result['generated']) || isset($result['exists']))) {
+                    return (bool)($result['generated'] ?? $result['exists']);
+                }
+            }
+            return isset($this->generatedWorlds[strtolower($name)]);
         }
 
         public function isWorldGenerating(string $name): bool
@@ -2200,46 +2869,80 @@ namespace pocketmine\world {
          */
         public function tick(int $currentTick = 0): void
         {
+            $this->syncWithHost();
             foreach ($this->worlds as $world) {
                 $world->doTick($currentTick);
             }
             if ($this->autoSave && ++$this->autoSaveTicker >= $this->autoSaveInterval) {
                 $this->autoSaveTicker = 0;
                 if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                    \pocketmine\runtime\Bridge::hostCall('world.do_auto_save', []);
+                    \pocketmine\runtime\Bridge::hostCall('world.do_auto_save', ['world' => $this->defaultWorldName]);
                 }
             }
+        }
+
+        private static function optionsToArray(mixed $options): array
+        {
+            if ($options instanceof WorldCreationOptions) {
+                $out = [
+                    'seed' => $options->getSeed(),
+                    'difficulty' => $options->getDifficulty(),
+                ];
+                if ($options->getGeneratorClass() !== '') {
+                    $out['generator'] = $options->getGeneratorClass();
+                }
+                if ($options->getGeneratorOptions() !== '') {
+                    $out['generator_options'] = $options->getGeneratorOptions();
+                }
+                $spawn = $options->getSpawnPosition();
+                if ($spawn !== null) {
+                    $out['spawn'] = [$spawn->x, $spawn->y, $spawn->z];
+                }
+                return $out;
+            }
+            return is_array($options) ? $options : [];
         }
 
         /**
          * PM `WorldManager::generateWorld(string $name, WorldCreationOptions $options, bool $backgroundGeneration = true): bool`.
          *
          * $options acepta `WorldCreationOptions|array|null` por compatibilidad
-         * con plugins que pasan un array de opciones. Single-world: si ya
-         * está cargado devuelve `false` (como PM); si no, registra el nombre
-         * (reusando el generador) y devuelve `true`.
+         * con plugins que pasan un array de opciones.
          */
         public function generateWorld(string $name, mixed $options = null, bool $backgroundGeneration = true): bool
         {
             if (trim($name) === '' || $this->isWorldGenerated($name)) {
                 return false;
             }
-            $this->getOrCreate($name);
+            $optionPayload = self::optionsToArray($options);
+            $info = $optionPayload;
             if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                \pocketmine\runtime\Bridge::hostCall('world.generate', ['world' => $name]);
+                $result = \pocketmine\runtime\Bridge::hostCall('world.generate', ['world' => $name] + $optionPayload);
+                if ($result === false || (is_array($result) && isset($result['ok']) && !$result['ok'])) {
+                    return false;
+                }
+                if (is_array($result)) {
+                    $info = array_merge($info, $result);
+                }
             }
+            $this->getOrCreate($name, $info);
             return true;
         }
 
         public function getAutoSave(): bool
         {
             if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                $result = \pocketmine\runtime\Bridge::hostCall('world.get_auto_save', []);
-                if (is_array($result) && isset($result['auto_save'])) {
-                    return (bool)$result['auto_save'];
-                }
-                if (is_bool($result)) {
-                    return $result;
+                foreach (['world.get_auto_save', 'world.get_autosave'] as $method) {
+                    $result = \pocketmine\runtime\Bridge::hostCall($method, ['world' => $this->defaultWorldName]);
+                    if (is_array($result) && (isset($result['auto_save']) || isset($result['autosave']))) {
+                        return (bool)($result['auto_save'] ?? $result['autosave']);
+                    }
+                    if (is_bool($result)) {
+                        return $result;
+                    }
+                    if ($result !== null && !is_array($result)) {
+                        break;
+                    }
                 }
             }
             return $this->autoSave;
@@ -2249,25 +2952,28 @@ namespace pocketmine\world {
         {
             $this->autoSave = $autoSave;
             if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                \pocketmine\runtime\Bridge::hostCall('world.set_auto_save', ['auto_save' => $autoSave]);
+                $params = ['world' => $this->defaultWorldName, 'auto_save' => $autoSave, 'autosave' => $autoSave];
+                if (\pocketmine\runtime\Bridge::hostCall('world.set_auto_save', $params) === null) {
+                    \pocketmine\runtime\Bridge::hostCall('world.set_autosave', $params);
+                }
             }
         }
-
-        private bool $autoSave = true;
-        /** PM `WorldManager::TICKS_PER_AUTOSAVE` (300s * 20 tps). */
-        private int $autoSaveInterval = 6000;
-        private int $autoSaveTicker = 0;
 
         /** PM `WorldManager::getAutoSaveInterval()`. */
         public function getAutoSaveInterval(): int
         {
             if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                $result = \pocketmine\runtime\Bridge::hostCall('world.get_auto_save_interval', []);
-                if (is_array($result) && isset($result['interval'])) {
-                    return (int)$result['interval'];
-                }
-                if (is_int($result)) {
-                    return $result;
+                foreach (['world.get_auto_save_interval', 'world.get_autosave_interval'] as $method) {
+                    $result = \pocketmine\runtime\Bridge::hostCall($method, ['world' => $this->defaultWorldName]);
+                    if (is_array($result) && isset($result['interval'])) {
+                        return (int)$result['interval'];
+                    }
+                    if (is_int($result)) {
+                        return $result;
+                    }
+                    if ($result !== null && !is_array($result)) {
+                        break;
+                    }
                 }
             }
             return $this->autoSaveInterval;
@@ -2281,23 +2987,24 @@ namespace pocketmine\world {
             }
             $this->autoSaveInterval = $autoSaveTicks;
             if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
-                \pocketmine\runtime\Bridge::hostCall('world.set_auto_save_interval', ['interval' => $autoSaveTicks]);
+                $params = ['world' => $this->defaultWorldName, 'interval' => $autoSaveTicks];
+                if (\pocketmine\runtime\Bridge::hostCall('world.set_auto_save_interval', $params) === null) {
+                    \pocketmine\runtime\Bridge::hostCall('world.set_autosave_interval', $params);
+                }
             }
         }
 
         /**
          * PM `WorldManager::loadWorld` overloads: accepts a `World` (legacy
          * bridge path) or a world name string (PM5 primary path).
-         *
-         * String path: devuelve `false` si el nombre está vacío o si la
-         * carpeta no existe en modo multi-world; en single-world registra el
-         * nombre (reusa el generador) y devuelve `true` (documentado en
-         * `world_state.rs`).
          */
         public function loadWorld(World|string $world, bool $autoUpgrade = true): bool
         {
             if ($world instanceof World) {
-                $this->worlds[strtolower($world->getName())] = $world;
+                $key = strtolower($world->getFolderName());
+                $this->worlds[$key] = $world;
+                $this->generatedWorlds[$key] = true;
+                $world->setLoaded(true);
                 return true;
             }
             if (trim($world) === '') {
@@ -2306,16 +3013,52 @@ namespace pocketmine\world {
             if ($this->isWorldLoaded($world)) {
                 return true;
             }
+            if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
+                $result = \pocketmine\runtime\Bridge::hostCall('world.load', [
+                    'world' => $world,
+                    'auto_upgrade' => $autoUpgrade,
+                ]);
+                if ($result === false) {
+                    return false;
+                }
+                if (is_array($result)) {
+                    if (($result['ok'] ?? true) === false || ($result['loaded'] ?? true) === false) {
+                        return false;
+                    }
+                    $this->getOrCreate($world, $result);
+                    return true;
+                }
+                if ($result === true) {
+                    $this->getOrCreate($world);
+                    return true;
+                }
+            }
             $this->getOrCreate($world);
             return true;
         }
 
         public function unloadWorld(World $world, bool $forceUnload = false): bool
         {
-            if ($world->getName() === $this->defaultWorldName && !$forceUnload) {
+            $this->syncWithHost();
+            $folder = $world->getFolderName();
+            $key = strtolower($folder);
+            if (strtolower($this->defaultWorldName) === $key && !$forceUnload) {
                 throw new \InvalidArgumentException('The default world cannot be unloaded while running, please switch worlds.');
             }
-            unset($this->worlds[strtolower($world->getName())]);
+            if (!isset($this->worlds[$key])) {
+                return false;
+            }
+            if (class_exists(\pocketmine\runtime\Bridge::class) && \pocketmine\runtime\Bridge::isActive()) {
+                $result = \pocketmine\runtime\Bridge::hostCall('world.unload', [
+                    'world' => $folder,
+                    'force' => $forceUnload,
+                ]);
+                if ($result === false || (is_array($result) && isset($result['ok']) && !$result['ok'])) {
+                    return false;
+                }
+            }
+            unset($this->worlds[$key]);
+            $world->setLoaded(false);
             return true;
         }
 
@@ -2324,10 +3067,12 @@ namespace pocketmine\world {
             if ($world === null) {
                 return false;
             }
-            if ($this->isWorldLoaded($world->getFolderName()) && $world !== $this->getDefaultWorld()) {
-                $this->defaultWorldName = $world->getName();
-            }
-            $this->worlds[strtolower($world->getName())] = $world;
+            $folder = $world->getFolderName();
+            $key = strtolower($folder);
+            $this->worlds[$key] = $world;
+            $this->generatedWorlds[$key] = true;
+            $world->setLoaded(true);
+            $this->defaultWorldName = $folder;
             return true;
         }
     }

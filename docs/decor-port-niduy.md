@@ -19,7 +19,7 @@ PocketMine ya existente, manteniendo árboles/ores actuales.
 
 | Capa | niduy (`minecraft.ts` / `const.ts`) | `NormalGenerator` Rust (antes) | Este port | Test que lo cubre |
 |---|---|---|---|---|
-| Terreno base | Ruido Java 1.18+ (`BiomeNoise`, splines, `Xoroshiro`) | Simplex 3D PocketMine + elevación gaussiana por bioma | Sin cambio (la semilla 0 manda) | `java_chunk_test` (fluid 812) |
+| Terreno base | Ruido Java 1.18+ (`BiomeNoise`, splines, `Xoroshiro`) | Simplex 3D PocketMine + elevación gaussiana por bioma | Sin cambio (la semilla 0 manda) | `java_chunk_test` (fluid 600, golden actual) |
 | GroundCover | No existe (biomas continuos) | `GroundCoverPopulator` en `generate_base_chunk` | Sin cambio | `generator_test` |
 | Árboles | **No existen** | `TreePopulator` Oak/Spruce/Birch por bioma (`populators/tree.rs`) | Sin cambio (ya es PocketMine) | `decor_port_test::cave_generation_is_deterministic` (vóxeles estables) |
 | Hierba alta | No existe | `TallGrassPopulator` por bioma | Sin cambio | `generator_test` |
@@ -41,6 +41,13 @@ PocketMine ya existente, manteniendo árboles/ores actuales.
   No consume RNG ni toca el terreno base.
 
 ## Invariantes preservadas (seed 0)
+
+> Tabla **histórica** del port niduy, cuando `NormalGenerator` era el
+> generador PocketMine-style. Hoy `NormalGenerator` es `VanillaGenerator`
+> (densidad, reglas de superficie y biomas de Java 1.18+), y las cifras
+> vigentes, medidas celda a celda, viven en `java_chunk_test`: (0,0) 178
+> columnas con agua en Y62 / fluid 600 / 3852 bloques §7; (29,1) bioma
+> océano (4), 0 agua y fluid 0 porque el terreno queda en Y 68..80.
 
 | Chunk | Bioma | Agua sec. 7 | Bloques sec. 7 | Antes | Después |
 |---|---|---|---|---|---|
@@ -70,7 +77,7 @@ las 12 configs usa rango 1, sin pérdida de paridad).
 - Nuevos: `crates/bedrock-world/tests/decor_port_test.rs` (7 tests, todos ✔
   en copia aislada — ver abajo).
 - Existentes intactos: `java_chunk_test` (8 ✔, incluido
-  `real_column_chunk_0_0_ocean_water_y62_fluidcount_812`),
+  `real_column_chunk_0_0_river_water_y62_fluidcount_600`),
   `generator_test` (6 ✔), lib unittests (17 ✔).
 
 > Nota de entorno: durante el trabajo el workspace compartido contenía en

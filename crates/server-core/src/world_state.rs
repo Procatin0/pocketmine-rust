@@ -29,12 +29,15 @@
 //! the single overworld and are documented as best-effort in `world.php`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
 use bedrock_protocol::types::Vector3f;
 use bedrock_protocol::ItemStack;
 use bedrock_world::chunk::{Chunk, MIN_SUBCHUNK_INDEX};
+use bedrock_world::nbt_le::NbtTag;
+use bedrock_world::storage::{PersistedChunk, RegionWorldProvider};
 use bedrock_world::WorldGenerator;
 use parking_lot::{Mutex, RwLock};
 
@@ -297,6 +300,8 @@ pub struct WorldState {
     /// Explosions (primed TNT) queued by the tick, with their block damage
     /// already applied; `SessionManager` applies player damage.
     pending_explosions: Mutex<Vec<Explosion>>,
+    /// Firework rocket blasts queued by the tick.
+    pending_firework_blasts: Mutex<Vec<FireworkBlast>>,
     /// `LevelEventPacket`s produced by the world itself (PM
     /// `World::addSound()` with a level-event sound, e.g. `AnvilFallSound`):
     /// `(event id, event data, x, y, z)`. Drained once per tick by
@@ -337,6 +342,29 @@ pub struct WorldState {
     random_tick_speed: AtomicI32,
     /// Seed source for the random-tick sampler, bumped once per pass.
     random_tick_seed: std::sync::atomic::AtomicU64,
+    /// Active furnace/blast-furnace/smoker positions tracking fuel & cook ticks.
+    furnaces: Mutex<HashMap<(i32, i32, i32), crate::survival::FurnaceState>>,
+    /// Disk provider when this world lives under `<worlds>/<name>/`.
+    /// `None` keeps the legacy single-file `world.json` behaviour used by
+    /// tests and by callers that never attach a world directory.
+    storage: RwLock<Option<Arc<RegionWorldProvider>>>,
+    /// `generatorName` stored in `level.dat` (e.g. `vanilla`, `flat`).
+    generator_name: RwLock<String>,
+    /// `generatorOptions` stored in `level.dat` (flat preset, etc.).
+    generator_options: RwLock<String>,
+    /// `GameType` stored in `level.dat`: default gamemode for this world.
+    game_type: AtomicI32,
+    /// Unknown `level.dat` tags preserved verbatim across saves.
+    level_dat_extras: RwLock<Vec<(String, NbtTag)>>,
+    /// Chunks changed since the last flush to the region provider.
+    dirty_chunks: Mutex<HashSet<(i32, i32)>>,
+    /// Chunks whose container/furnace/entity blobs were already restored from
+    /// disk. Prevents re-applying an old blob over newer in-memory state when
+    /// the column cache evicts and the chunk is rebuilt.
+    hydrated_chunks: Mutex<HashSet<(i32, i32)>>,
+    /// Chunks known to exist on disk (loaded from or flushed to the provider).
+    /// `ChunkLoadEvent::isNewChunk()` is the complement.
+    disk_chunks: Mutex<HashSet<(i32, i32)>>,
 }
 
 /// Maximum entities simulated at once: a griefing sand column or an item
@@ -447,6 +475,17 @@ pub struct Explosion {
     pub blocks: Vec<(i32, i32, i32, u32)>,
 }
 
+/// A firework rocket explosion queued by the entity tick.
+///
+/// Fireworks do not destroy blocks, but deal damage to nearby living entities
+/// and players according to `force * sqrt((5 - distance) / 5)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FireworkBlast {
+    pub position: Vector3f,
+    pub force: f32,
+    pub owner_runtime_id: u64,
+}
+
 /// Fires the block events the world tick produces (`BlockSpreadEvent` from the
 /// fluid/random-tick pass and `BlockFormEvent` from liquid collisions).
 ///
@@ -479,38 +518,35 @@ struct ChunkPayloadCache {
     order: VecDeque<(i32, i32)>,
 }
 
-/// Maximum cached chunk payloads (covers a full `view-distance: 6` area
-/// of 169 columns per player with headroom for two players).
-const CHUNK_PAYLOAD_CACHE_CAP: usize = 1_152;
+/// Maximum cached chunk payloads (covers two full `view-distance: 16`
+/// view areas of 1,089 columns per player with headroom).
+const CHUNK_PAYLOAD_CACHE_CAP: usize = 2_560;
 
 /// FIFO cache of in-memory [`Chunk`] objects (see
-/// [`WorldState::get_chunk_cached`]). Paletted chunks are small, so
-/// they stay far cheaper than regeneration stalls on the Java tick.
-/// Sized for two full view areas at radius 10 (441 columns each):
-/// at 512 the moving window's oldest (nearest-inserted) columns were
-/// FIFO-evicted while still on screen, forcing ~18 ms regenerations
-/// on the tick path.
+/// [`WorldState::get_chunk_cached`]). Shared as `Arc<Chunk>` between
+/// Bedrock payload serialization and Java chunk conversion so whichever
+/// side builds a column first avoids regenerating it for the other.
 struct ChunkObjectCache {
-    entries: HashMap<(i32, i32), Chunk>,
+    entries: HashMap<(i32, i32), Arc<Chunk>>,
     order: VecDeque<(i32, i32)>,
 }
 
-/// Maximum cached chunk objects.
-const CHUNK_OBJECT_CACHE_CAP: usize = 1024;
+/// Maximum cached chunk objects (sized for two full `view-distance: 16`
+/// areas of 1,089 columns per player with headroom).
+const CHUNK_OBJECT_CACHE_CAP: usize = 2_560;
 
 /// FIFO cache of the columns the random-tick pass reads.
 ///
 /// Holds `Arc<Chunk>`, so eviction and re-insertion only move refcounts.
-/// Sized for two full `view-distance: 16` view areas (33x33 columns each),
-/// because the ticking set is a subset of what is streamed and the newest
-/// insertion is not necessarily the nearest column.
+/// Sized generously for multiple `view-distance: 16` view areas so neither
+/// random-ticking nor `block_at` misses loaded columns.
 struct LoadedColumnCache {
     entries: HashMap<(i32, i32), Arc<Chunk>>,
     order: VecDeque<(i32, i32)>,
 }
 
 /// Maximum cached ticking columns (see [`LoadedColumnCache`]).
-const LOADED_COLUMN_CACHE_CAP: usize = 2048;
+const LOADED_COLUMN_CACHE_CAP: usize = 4_096;
 
 /// A `World::addSound()`/`World::addParticle()` call queued by the PHP host.
 ///
@@ -557,11 +593,20 @@ pub enum PendingWorldEvent {
     DifficultyChanged { old: i32, new: i32 },
     /// `WorldSaveEvent` from `World::save()` (manual, `/save-all`, autosave).
     Saved,
+    /// `ChunkUnloadEvent` after a column left memory.
+    ChunkUnloaded { chunk_x: i32, chunk_z: i32 },
+    /// `WorldInitEvent` when a new world directory is created.
+    WorldInitialized,
+    /// `WorldLoadEvent` when an existing world directory enters memory.
+    WorldLoaded,
+    /// `WorldUnloadEvent` when a world leaves memory.
+    WorldUnloaded,
 }
 
 impl WorldState {
     pub fn new(name: impl Into<String>, generator: Arc<dyn WorldGenerator>) -> Self {
         let spawn = generator.spawn_position();
+        let generator_name = generator.name().to_string();
         Self {
             name: name.into(),
             generator,
@@ -602,6 +647,7 @@ impl WorldState {
             pending_projectile_hits: Mutex::new(Vec::new()),
             pending_projectile_damage: Mutex::new(Vec::new()),
             pending_explosions: Mutex::new(Vec::new()),
+            pending_firework_blasts: Mutex::new(Vec::new()),
             pending_level_events: Mutex::new(Vec::new()),
             pending_level_events_at: Mutex::new(Vec::new()),
             pending_world_effects: Mutex::new(Vec::new()),
@@ -618,6 +664,15 @@ impl WorldState {
             // `World::__construct()`: the Java default random tick speed.
             random_tick_speed: AtomicI32::new(crate::random_tick::DEFAULT_RANDOM_TICK_SPEED),
             random_tick_seed: std::sync::atomic::AtomicU64::new(0x5DEE_CE66_D1CE_4E5B),
+            furnaces: Mutex::new(HashMap::new()),
+            storage: RwLock::new(None),
+            generator_name: RwLock::new(generator_name),
+            generator_options: RwLock::new(String::new()),
+            game_type: AtomicI32::new(0),
+            level_dat_extras: RwLock::new(Vec::new()),
+            dirty_chunks: Mutex::new(HashSet::new()),
+            hydrated_chunks: Mutex::new(HashSet::new()),
+            disk_chunks: Mutex::new(HashSet::new()),
         }
     }
 
@@ -629,6 +684,252 @@ impl WorldState {
     /// must use this (see `StartGame` wiring) instead of a literal.
     pub fn seed(&self) -> u64 {
         self.generator.seed() as u64
+    }
+
+    /// `level.dat` `generatorName`.
+    pub fn generator_name(&self) -> String {
+        self.generator_name.read().clone()
+    }
+
+    /// Overrides the generator name persisted in `level.dat`.
+    pub fn set_generator_name(&self, name: impl Into<String>) {
+        *self.generator_name.write() = name.into();
+    }
+
+    /// `level.dat` `generatorOptions` (flat preset, custom generator options).
+    pub fn generator_options(&self) -> String {
+        self.generator_options.read().clone()
+    }
+
+    /// Overrides the generator options persisted in `level.dat`.
+    pub fn set_generator_options(&self, options: impl Into<String>) {
+        *self.generator_options.write() = options.into();
+    }
+
+    /// `level.dat` `GameType`: default gamemode for this world.
+    pub fn game_type(&self) -> i32 {
+        self.game_type.load(Ordering::Relaxed)
+    }
+
+    /// Updates the default gamemode stored in `level.dat`.
+    pub fn set_game_type(&self, game_type: i32) {
+        self.game_type.store(game_type.clamp(0, 2), Ordering::Relaxed);
+    }
+
+    /// Unknown `level.dat` tags preserved across saves.
+    pub fn level_dat_extras(&self) -> Vec<(String, NbtTag)> {
+        self.level_dat_extras.read().clone()
+    }
+
+    /// Applies metadata read from `level.dat` without firing plugin events.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_loaded_metadata(
+        &self,
+        spawn: (i32, i32, i32),
+        difficulty: i32,
+        game_type: i32,
+        current_tick: i64,
+        do_daylight_cycle: bool,
+        auto_save: bool,
+        auto_save_interval: i32,
+        generator_name: &str,
+        generator_options: &str,
+        extra_tags: Vec<(String, NbtTag)>,
+    ) {
+        *self.spawn.write() = spawn;
+        self.difficulty
+            .store(difficulty.clamp(0, 3), Ordering::Relaxed);
+        self.game_type
+            .store(game_type.clamp(0, 2), Ordering::Relaxed);
+        self.scheduled_tick
+            .store(current_tick.clamp(0, i32::MAX as i64) as i32, Ordering::Relaxed);
+        self.time_running
+            .store(do_daylight_cycle, Ordering::Relaxed);
+        self.auto_save.store(auto_save, Ordering::Relaxed);
+        if auto_save_interval > 0 {
+            self.auto_save_interval
+                .store(auto_save_interval, Ordering::Relaxed);
+        }
+        *self.generator_name.write() = generator_name.to_string();
+        *self.generator_options.write() = generator_options.to_string();
+        *self.level_dat_extras.write() = extra_tags;
+    }
+
+    /// Binds this world to a `pmregion` directory. When `level_dat` is
+    /// supplied its metadata is applied first (loading an existing world);
+    /// otherwise the caller is creating a new world and is expected to call
+    /// [`WorldState::save_level_dat`] afterwards.
+    pub fn attach_storage(
+        &self,
+        provider: Arc<RegionWorldProvider>,
+        level_dat: Option<&bedrock_world::LevelDat>,
+    ) -> Result<(), String> {
+        if let Some(dat) = level_dat {
+            crate::world_storage::apply_level_dat(self, dat);
+        }
+        *self.storage.write() = Some(provider);
+        Ok(())
+    }
+
+    /// Disk provider backing this world, if any.
+    pub fn storage_provider(&self) -> Option<Arc<RegionWorldProvider>> {
+        self.storage.read().clone()
+    }
+
+    /// True when the world is backed by a `pmregion` directory.
+    pub fn is_persistent(&self) -> bool {
+        self.storage.read().is_some()
+    }
+
+    /// World directory (`<worlds>/<name>/`) when persistent.
+    pub fn world_dir(&self) -> Option<std::path::PathBuf> {
+        self.storage
+            .read()
+            .as_ref()
+            .map(|provider| provider.world_dir().to_path_buf())
+    }
+
+    /// Provider identifier (`"pmregion"`), or `"json"` for legacy worlds.
+    pub fn provider_name(&self) -> &'static str {
+        if self.storage.read().is_some() {
+            RegionWorldProvider::PROVIDER_NAME
+        } else {
+            "json"
+        }
+    }
+
+    /// Marks `(chunk_x, chunk_z)` for the next flush.
+    pub(crate) fn mark_chunk_dirty(&self, chunk_x: i32, chunk_z: i32) {
+        if self.storage.read().is_some() {
+            self.dirty_chunks.lock().insert((chunk_x, chunk_z));
+        }
+    }
+
+    /// True when the chunk already exists on disk (loaded or flushed).
+    pub fn is_chunk_saved(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        self.disk_chunks.lock().contains(&(chunk_x, chunk_z))
+    }
+
+    /// Chunk coordinates with block edits.
+    pub fn edited_chunk_coords(&self) -> Vec<(i32, i32)> {
+        self.edits.read().keys().copied().collect()
+    }
+
+    /// Chunk coordinates with biome overrides.
+    pub fn biome_override_chunk_coords(&self) -> Vec<(i32, i32)> {
+        self.biome_overrides
+            .read()
+            .keys()
+            .map(|(x, z)| (x >> 4, z >> 4))
+            .collect()
+    }
+
+    /// Chunks changed since the last flush.
+    pub fn dirty_chunk_count(&self) -> usize {
+        self.dirty_chunks.lock().len()
+    }
+
+    /// Flushes every dirty chunk plus `level.dat` to the attached provider.
+    pub fn save_to_disk(&self) -> std::io::Result<()> {
+        if self.storage.read().is_none() {
+            return Ok(());
+        }
+        self.flush_dirty_chunks_to_disk()?;
+        self.save_level_dat()
+    }
+
+    /// Flushes all dirty chunks, grouping them by region.
+    pub fn flush_dirty_chunks_to_disk(&self) -> std::io::Result<usize> {
+        let coords: Vec<(i32, i32)> = self.dirty_chunks.lock().iter().copied().collect();
+        self.flush_chunks_to_disk(&coords)
+    }
+
+    /// Flushes `coords` to the attached provider. Returns how many chunks were
+    /// written. A world without a provider is a no-op.
+    pub fn flush_chunks_to_disk(&self, coords: &[(i32, i32)]) -> std::io::Result<usize> {
+        let Some(provider) = self.storage_provider() else {
+            return Ok(0);
+        };
+        self.flush_chunks_to_provider(&provider, coords)
+    }
+
+    /// Flush implementation shared with the legacy `world.json` migration,
+    /// which has a provider before `attach_storage` runs.
+    pub(crate) fn flush_chunks_to_provider(
+        &self,
+        provider: &RegionWorldProvider,
+        coords: &[(i32, i32)],
+    ) -> std::io::Result<usize> {
+        if coords.is_empty() {
+            return Ok(0);
+        }
+        let mut records = Vec::with_capacity(coords.len());
+        for &(chunk_x, chunk_z) in coords {
+            let chunk = self.get_chunk(chunk_x, chunk_z);
+            let containers = self.redstone.containers_in_chunk(chunk_x, chunk_z);
+            let furnaces = self.furnaces_in_chunk(chunk_x, chunk_z);
+            let (entities, effects) = self.chunk_entities_snapshot(chunk_x, chunk_z);
+            let mut record = PersistedChunk::new(chunk_x, chunk_z, chunk);
+            record.tiles_blob = crate::world_storage::encode_chunk_tiles(&containers, &furnaces);
+            record.entities_blob =
+                crate::world_storage::encode_chunk_entities(&entities, &effects);
+            records.push(record);
+        }
+        provider
+            .save_chunks(&records)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error.to_string()))?;
+        {
+            let mut dirty = self.dirty_chunks.lock();
+            let mut disk = self.disk_chunks.lock();
+            for &coord in coords {
+                dirty.remove(&coord);
+                disk.insert(coord);
+            }
+        }
+        Ok(records.len())
+    }
+
+    /// Writes `level.dat` from the live metadata.
+    pub fn save_level_dat(&self) -> std::io::Result<()> {
+        let Some(provider) = self.storage_provider() else {
+            return Ok(());
+        };
+        let dat = crate::world_storage::world_to_level_dat(
+            self,
+            &self.generator_name(),
+            &self.generator_options(),
+        );
+        provider
+            .save_level_dat(&dat)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error.to_string()))
+    }
+
+    /// Drops a column from every in-memory cache, optionally flushing it
+    /// first. Returns false when the world has no provider (legacy worlds keep
+    /// every edit in `world.json`).
+    pub fn unload_chunk(&self, chunk_x: i32, chunk_z: i32, try_save: bool) -> bool {
+        if self.storage.read().is_none() {
+            return false;
+        }
+        if try_save && self.dirty_chunks.lock().contains(&(chunk_x, chunk_z)) {
+            if let Err(error) = self.flush_chunks_to_disk(&[(chunk_x, chunk_z)]) {
+                tracing::warn!(
+                    world = %self.name,
+                    chunk_x,
+                    chunk_z,
+                    %error,
+                    "Could not flush chunk before unload"
+                );
+                return false;
+            }
+        }
+        let key = (chunk_x, chunk_z);
+        self.chunk_cache.lock().entries.remove(&key);
+        self.chunk_object_cache.lock().entries.remove(&key);
+        self.loaded_columns.lock().entries.remove(&key);
+        self.hydrated_chunks.lock().remove(&key);
+        self.queue_world_event(PendingWorldEvent::ChunkUnloaded { chunk_x, chunk_z });
+        true
     }
 
     /// Difficulty: 0 peaceful, 1 easy, 2 normal, 3 hard.
@@ -719,6 +1020,10 @@ impl WorldState {
         {
             let _scope = crate::profiler::scope("world.redstone");
             crate::redstone::tick(self, now);
+        }
+        {
+            let _scope = crate::profiler::scope("world.furnaces");
+            self.tick_furnaces();
         }
         if self.is_time_running() {
             self.set_time(self.time().saturating_add(1))
@@ -940,6 +1245,7 @@ impl WorldState {
             self.chunk_object_cache.lock().entries.remove(&chunk);
             self.loaded_columns.lock().entries.remove(&chunk);
             *self.chunk_versions.lock().entry(chunk).or_insert(0) += 1;
+            self.mark_chunk_dirty(chunk.0, chunk.1);
         }
         changed
     }
@@ -1020,6 +1326,190 @@ impl WorldState {
     /// `Dispenser::onClose`, ...: the contents stay in the block).
     pub fn set_container_slots(&self, pos: (i32, i32, i32), slots: Vec<ItemStack>) {
         self.redstone.set_container(pos, slots);
+        self.mark_chunk_dirty(pos.0 >> 4, pos.2 >> 4);
+        self.wake_furnace(pos);
+    }
+
+    /// Registers a furnace/blast-furnace/smoker at `pos` for active ticks when
+    /// it holds fuel, input, or active burn state.
+    pub fn wake_furnace(&self, pos: (i32, i32, i32)) {
+        let block_id = self.block_at(pos.0, pos.1, pos.2);
+        let Some(name) = bedrock_world::block_states::state_name(block_id) else {
+            return;
+        };
+        let Some(kind) = bedrock_world::block_states::ContainerKind::from_block_name(name) else {
+            return;
+        };
+        if !matches!(
+            kind,
+            bedrock_world::block_states::ContainerKind::Furnace
+                | bedrock_world::block_states::ContainerKind::BlastFurnace
+                | bedrock_world::block_states::ContainerKind::Smoker
+        ) {
+            return;
+        }
+        let mut furnaces = self.furnaces.lock();
+        furnaces.entry(pos).or_default();
+    }
+
+    /// Current furnace burn/cook timers at `pos`, if tracked.
+    pub fn furnace_state(&self, pos: (i32, i32, i32)) -> Option<crate::survival::FurnaceState> {
+        self.furnaces.lock().get(&pos).copied()
+    }
+
+    /// Extracts whole accumulated smelting XP points from the furnace at `pos`.
+    pub fn take_furnace_xp(&self, pos: (i32, i32, i32)) -> i32 {
+        let mut furnaces = self.furnaces.lock();
+        let Some(state) = furnaces.get_mut(&pos) else {
+            return 0;
+        };
+        let whole = state.stored_xp.floor() as i32;
+        if whole > 0 {
+            state.stored_xp = (state.stored_xp - whole as f32).max(0.0);
+        }
+        whole
+    }
+
+    /// Advances every active furnace, blast furnace, and smoker by one game tick.
+    pub fn tick_furnaces(&self) {
+        use bedrock_world::block_states::{self, ContainerKind};
+
+        let positions: Vec<(i32, i32, i32)> = {
+            let furnaces = self.furnaces.lock();
+            if furnaces.is_empty() {
+                return;
+            }
+            furnaces.keys().copied().collect()
+        };
+
+        for pos in positions {
+            let block_id = self.block_at(pos.0, pos.1, pos.2);
+            let Some(name) = block_states::state_name(block_id) else {
+                self.furnaces.lock().remove(&pos);
+                continue;
+            };
+            let Some(kind) = ContainerKind::from_block_name(name) else {
+                self.furnaces.lock().remove(&pos);
+                continue;
+            };
+            let (block_kind, base_unlit, base_lit) = match kind {
+                ContainerKind::Furnace => ("furnace", "furnace", "lit_furnace"),
+                ContainerKind::BlastFurnace => ("blast_furnace", "blast_furnace", "lit_blast_furnace"),
+                ContainerKind::Smoker => ("smoker", "smoker", "lit_smoker"),
+                _ => {
+                    self.furnaces.lock().remove(&pos);
+                    continue;
+                }
+            };
+
+            let cook_time = crate::crafting::CraftingManager::furnace_cook_ticks(block_kind) as i32;
+            let mut slots = self.container_slots(pos, 3);
+            let old_slots = slots.clone();
+
+            let mut state = {
+                let furnaces = self.furnaces.lock();
+                furnaces.get(&pos).copied().unwrap_or_default()
+            };
+            state.cook_time = cook_time;
+
+            let recipe_output = (!slots[0].is_empty())
+                .then(|| crate::crafting::manager().find_furnace_for(block_kind, &slots[0]))
+                .flatten()
+                .map(|r| r.output.clone());
+
+            let can_smelt = if let Some(ref output) = recipe_output {
+                let max_stack = crate::inventory::max_stack_size(output.network_id);
+                slots[2].is_empty()
+                    || (slots[2].network_id == output.network_id
+                        && slots[2].meta == output.meta
+                        && slots[2].count.saturating_add(output.count) <= max_stack)
+            } else {
+                false
+            };
+
+            if state.remaining_fuel > 0 {
+                state.remaining_fuel -= 1;
+            }
+
+            if state.remaining_fuel == 0 && can_smelt {
+                let burn_ticks = crate::survival::fuel_burn_ticks(&slots[1]);
+                if burn_ticks > 0 {
+                    let is_lava_bucket = crate::inventory::item_canonical_name(slots[1].network_id)
+                        .map(|n| n.ends_with("lava_bucket"))
+                        .unwrap_or(false);
+                    if is_lava_bucket {
+                        if let Some(bucket_id) = crate::inventory::item_network_id("minecraft:bucket") {
+                            slots[1] = ItemStack::new(bucket_id, 1);
+                        } else {
+                            slots[1] = ItemStack::empty();
+                        }
+                    } else if slots[1].count > 1 {
+                        slots[1].count -= 1;
+                    } else {
+                        slots[1] = ItemStack::empty();
+                    }
+                    state.remaining_fuel = burn_ticks;
+                    state.total_fuel = burn_ticks;
+                }
+            }
+
+            if state.remaining_fuel > 0 && can_smelt {
+                state.smelt_progress += 1;
+                if state.smelt_progress >= cook_time {
+                    if let Some(output) = recipe_output {
+                        if slots[0].count > 1 {
+                            slots[0].count -= 1;
+                        } else {
+                            slots[0] = ItemStack::empty();
+                        }
+                        if slots[2].is_empty() {
+                            slots[2] = output;
+                        } else {
+                            slots[2].count = slots[2].count.saturating_add(output.count);
+                        }
+                        state.smelt_progress = 0;
+                        state.stored_xp += 0.7;
+                    }
+                }
+            } else {
+                state.smelt_progress = 0;
+            }
+
+            let burning = state.remaining_fuel > 0;
+            let desired_base = if burning { base_lit } else { base_unlit };
+            if name != desired_base {
+                if let Some(mut next_id) = block_states::network_id(desired_base) {
+                    if let Some(dir) = block_states::string_property(block_id, "minecraft:cardinal_direction") {
+                        if let Some(with_dir) = block_states::with_property(next_id, "minecraft:cardinal_direction", dir) {
+                            next_id = with_dir;
+                        }
+                    }
+                    if let Some(facing) = block_states::int_property(block_id, "facing_direction") {
+                        if let Some(with_dir) = block_states::with_property(next_id, "facing_direction", &facing.to_string()) {
+                            next_id = with_dir;
+                        }
+                    }
+                    if next_id != block_id {
+                        self.set_block(pos.0, pos.1, pos.2, next_id);
+                    }
+                }
+            }
+
+            if slots != old_slots {
+                self.redstone.set_container(pos, slots.clone());
+            }
+
+            let keep = state.remaining_fuel > 0
+                || state.smelt_progress > 0
+                || state.stored_xp >= 1.0
+                || (can_smelt && !slots[1].is_empty());
+            if keep {
+                self.furnaces.lock().insert(pos, state);
+            } else {
+                self.furnaces.lock().remove(&pos);
+            }
+            self.mark_chunk_dirty(pos.0 >> 4, pos.2 >> 4);
+        }
     }
 
     /// Number of block updates waiting in the scheduled queue (tests).
@@ -1102,13 +1592,26 @@ impl WorldState {
 
     /// Block id at absolute coordinates, taking plugin edits into account.
     pub fn block_at(&self, x: i32, y: i32, z: i32) -> u32 {
+        let key = (x >> 4, z >> 4);
         if let Some(edit) = self
             .edits
             .read()
-            .get(&(x >> 4, z >> 4))
+            .get(&key)
             .and_then(|chunk| chunk.get(&(x, y, z)))
         {
             return *edit;
+        }
+        if let Some(chunk) = self.loaded_columns.lock().entries.get(&key).cloned() {
+            return chunk.get_block((x & 15) as usize, y, (z & 15) as usize);
+        }
+        if let Some(chunk) = self.chunk_object_cache.lock().entries.get(&key).cloned() {
+            return chunk.get_block((x & 15) as usize, y, (z & 15) as usize);
+        }
+        if self.storage.read().is_some() {
+            // Persistent worlds answer from the saved column: generate-on-demand
+            // would silently hide blocks that only exist on disk.
+            let chunk = self.build_chunk(x >> 4, z >> 4);
+            return chunk.get_block((x & 15) as usize, y, (z & 15) as usize);
         }
         self.generator.block_at(x, y, z)
     }
@@ -1199,6 +1702,7 @@ impl WorldState {
             .lock()
             .entry((x >> 4, z >> 4))
             .or_insert(0) += 1;
+        self.mark_chunk_dirty(x >> 4, z >> 4);
 
         let entry = changes.entry((x, y, z)).or_insert((previous, block_id));
         entry.1 = block_id;
@@ -1434,8 +1938,13 @@ impl WorldState {
             return None;
         }
         let id = entity.unique_id;
+        let chunk = (
+            (entity.position.x.floor() as i32) >> 4,
+            (entity.position.z.floor() as i32) >> 4,
+        );
         entities.insert(id, entity);
         drop(entities);
+        self.mark_chunk_dirty(chunk.0, chunk.1);
         // `World::addEntity()` -> `EntitySpawnEvent`, dispatched by the
         // session manager at the end of the tick (it owns the plugins).
         self.pending_entity_spawns.lock().push(id);
@@ -1471,6 +1980,24 @@ impl WorldState {
         motion: Option<Vector3f>,
         owner: &str,
     ) -> Option<i64> {
+        self.spawn_item_with_delay(
+            position,
+            item,
+            motion,
+            owner,
+            crate::entity::ITEM_PICKUP_DELAY,
+        )
+    }
+
+    /// Spawns an item entity with a specified pickup delay (e.g. 40 ticks for player drops).
+    pub fn spawn_item_with_delay(
+        &self,
+        position: Vector3f,
+        item: ItemStack,
+        motion: Option<Vector3f>,
+        owner: &str,
+        pickup_delay: i32,
+    ) -> Option<i64> {
         if item.is_empty() || item.count == 0 {
             return None;
         }
@@ -1486,8 +2013,8 @@ impl WorldState {
                 pseudo_random(unique_id.wrapping_mul(7)) * 0.2 - 0.1,
             )
         });
-        self.spawn_entity(crate::entity::Entity::item(
-            unique_id, runtime_id, position, item, motion, owner,
+        self.spawn_entity(crate::entity::Entity::item_with_delay(
+            unique_id, runtime_id, position, item, motion, owner, pickup_delay,
         ))
     }
 
@@ -1668,6 +2195,10 @@ impl WorldState {
         let Some(entity) = entities.get_mut(&unique_id) else {
             return false;
         };
+        let previous_chunk = (
+            (entity.position.x.floor() as i32) >> 4,
+            (entity.position.z.floor() as i32) >> 4,
+        );
         entity.position = position;
         if let Some(yaw) = yaw {
             entity.yaw = yaw.rem_euclid(360.0);
@@ -1676,6 +2207,13 @@ impl WorldState {
         if let Some(pitch) = pitch {
             entity.pitch = pitch.clamp(-90.0, 90.0);
         }
+        let chunk = (
+            (entity.position.x.floor() as i32) >> 4,
+            (entity.position.z.floor() as i32) >> 4,
+        );
+        drop(entities);
+        self.mark_chunk_dirty(previous_chunk.0, previous_chunk.1);
+        self.mark_chunk_dirty(chunk.0, chunk.1);
         true
     }
 
@@ -1686,6 +2224,10 @@ impl WorldState {
     pub fn set_entity_health(&self, unique_id: i64, health: f32) -> Option<(f32, f32)> {
         let mut entities = self.entities.write();
         let entity = entities.get_mut(&unique_id)?;
+        let chunk = (
+            (entity.position.x.floor() as i32) >> 4,
+            (entity.position.z.floor() as i32) >> 4,
+        );
         let crate::entity::EntityKind::Mob(mob) = &mut entity.kind else {
             return None;
         };
@@ -1694,7 +2236,10 @@ impl WorldState {
             // `Living::setHealth()` triggers `onDeath()` on the next tick.
             mob.dead_ticks = 0;
         }
-        Some((mob.health, mob.max_health))
+        let out = (mob.health, mob.max_health);
+        drop(entities);
+        self.mark_chunk_dirty(chunk.0, chunk.1);
+        Some(out)
     }
 
     /// `Entity::setMotion($motion)` from a plugin (`setMotion` returns
@@ -1705,6 +2250,12 @@ impl WorldState {
             return false;
         };
         entity.motion = motion;
+        let chunk = (
+            (entity.position.x.floor() as i32) >> 4,
+            (entity.position.z.floor() as i32) >> 4,
+        );
+        drop(entities);
+        self.mark_chunk_dirty(chunk.0, chunk.1);
         true
     }
 
@@ -1715,6 +2266,12 @@ impl WorldState {
             return false;
         };
         entity.name_tag = name_tag.to_string();
+        let chunk = (
+            (entity.position.x.floor() as i32) >> 4,
+            (entity.position.z.floor() as i32) >> 4,
+        );
+        drop(entities);
+        self.mark_chunk_dirty(chunk.0, chunk.1);
         true
     }
 
@@ -1749,10 +2306,35 @@ impl WorldState {
         std::mem::take(&mut *self.pending_explosions.lock())
     }
 
-    /// `World::dropItem($pos, $block->asItem())` for a broken block, plus the
-    /// contents of anything that holds an inventory (`InventoryHolder`).
-    pub fn drop_block_item(&self, x: i32, y: i32, z: i32, block_id: u32, owner: &str) {
-        if let Some(item) = crate::entity::block_item(block_id) {
+    /// Drains the firework rocket blasts produced this tick.
+    pub fn take_firework_blasts(&self) -> Vec<FireworkBlast> {
+        std::mem::take(&mut *self.pending_firework_blasts.lock())
+    }
+
+    /// `World::useBreakOn()`: `dropItem($pos->add(0.5, 0.5, 0.5), $item)` once
+    /// per `$block->getDrops($item)` entry, plus the contents of anything that
+    /// holds an inventory (`InventoryHolder`).
+    ///
+    /// The seed is derived from the position and the entity counter, so the
+    /// chance-based drops (`FortuneDropHelper`, leaves, gravel) stay
+    /// deterministic while varying between adjacent breaks.
+    pub fn drop_block_item(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_id: u32,
+        tool: &crate::block_info::BreakTool,
+        owner: &str,
+    ) {
+        let seed = (self
+            .next_entity_id
+            .load(std::sync::atomic::Ordering::Relaxed) as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((x as u64) << 42)
+            ^ ((y as u64) << 21)
+            ^ (z as u64);
+        for item in crate::block_drops::drops(block_id, tool, seed) {
             self.spawn_item(
                 Vector3f::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5),
                 item,
@@ -1770,6 +2352,10 @@ impl WorldState {
         };
         // `Entity::close()` drops the effect collection with the entity.
         self.entity_effects.lock().remove(&id);
+        self.mark_chunk_dirty(
+            (entity.position.x.floor() as i32) >> 4,
+            (entity.position.z.floor() as i32) >> 4,
+        );
         // `World::removeEntity()` on a live entity fires `EntityDespawnEvent`;
         // a dead one already fired `EntityDeathEvent`.
         if entity.is_alive() {
@@ -1788,6 +2374,16 @@ impl WorldState {
         self.entities.read().len()
     }
 
+    /// Chunk containing `unique_id`, if the entity is still in the world.
+    fn entity_chunk(&self, unique_id: i64) -> Option<(i32, i32)> {
+        self.entities.read().get(&unique_id).map(|entity| {
+            (
+                (entity.position.x.floor() as i32) >> 4,
+                (entity.position.z.floor() as i32) >> 4,
+            )
+        })
+    }
+
     /// `Living::getEffects()`: the entity's current `EffectInstance`s.
     pub fn entity_effects(&self, unique_id: i64) -> Vec<ActiveEffect> {
         self.entity_effects
@@ -1800,9 +2396,9 @@ impl WorldState {
     /// `Living::addEffect(EffectInstance)`: replaces an instance of the same
     /// effect type and returns `false` when the entity does not exist.
     pub fn add_entity_effect(&self, unique_id: i64, effect: ActiveEffect) -> bool {
-        if !self.entities.read().contains_key(&unique_id) {
+        let Some(chunk) = self.entity_chunk(unique_id) else {
             return false;
-        }
+        };
         let mut effects = self.entity_effects.lock();
         let list = effects.entry(unique_id).or_default();
         if let Some(existing) = list.iter_mut().find(|current| current.id == effect.id) {
@@ -1810,11 +2406,16 @@ impl WorldState {
         } else {
             list.push(effect);
         }
+        drop(effects);
+        self.mark_chunk_dirty(chunk.0, chunk.1);
         true
     }
 
     /// `Living::removeEffect(Effect)`: `false` when the effect was not active.
     pub fn remove_entity_effect(&self, unique_id: i64, effect_id: u32) -> bool {
+        let Some(chunk) = self.entity_chunk(unique_id) else {
+            return false;
+        };
         let mut effects = self.entity_effects.lock();
         let Some(list) = effects.get_mut(&unique_id) else {
             return false;
@@ -1825,16 +2426,28 @@ impl WorldState {
         if list.is_empty() {
             effects.remove(&unique_id);
         }
+        drop(effects);
+        if removed {
+            self.mark_chunk_dirty(chunk.0, chunk.1);
+        }
         removed
     }
 
     /// `Living::removeAllEffects()`: returns how many instances were dropped.
     pub fn clear_entity_effects(&self, unique_id: i64) -> usize {
-        self.entity_effects
+        let chunk = self.entity_chunk(unique_id);
+        let removed = self
+            .entity_effects
             .lock()
             .remove(&unique_id)
             .map(|list| list.len())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if removed > 0 {
+            if let Some(chunk) = chunk {
+                self.mark_chunk_dirty(chunk.0, chunk.1);
+            }
+        }
+        removed
     }
 
     /// `EffectCollection::tick()`: one tick off every finite effect, dropping
@@ -1893,6 +2506,11 @@ impl WorldState {
             if entity.closed {
                 continue;
             }
+            // Entity movement/health/AI changes are part of the chunk snapshot.
+            self.mark_chunk_dirty(
+                (entity.position.x.floor() as i32) >> 4,
+                (entity.position.z.floor() as i32) >> 4,
+            );
             // One hotspot per entity type (`entity.zombie`, `entity.item`, ...):
             // the report shows which kinds of entity are eating the tick.
             let _entity_scope = crate::profiler::scope_dyn(|| {
@@ -2076,6 +2694,59 @@ impl WorldState {
                     // `ExperienceOrb::DESPAWN_TICKS`.
                     if entity.ticks_lived as i32 >= crate::entity::XP_ORB_DESPAWN_TICKS {
                         entity.closed = true;
+                    }
+                }
+                crate::entity::EntityKind::FireworkRocket(data) => {
+                    entity.ticks_lived += 1;
+                    if entity.ticks_lived < 60 {
+                        // PM `FireworkRocket::entityBaseTick()` acceleration
+                        entity.motion.x += entity.motion.x * 0.15;
+                        entity.motion.y += 0.04;
+                        entity.motion.z += entity.motion.z * 0.15;
+                    }
+                    if entity.ticks_lived >= data.max_flight_time_ticks {
+                        entity.closed = true;
+                        let position = entity.position;
+                        let explosions = data.explosions.clone();
+                        let runtime_id = entity.runtime_id;
+                        let unique_id = entity.unique_id;
+
+                        if !explosions.is_empty() {
+                            // PM `FireworkParticlesAnimation` -> ActorEvent::FIREWORK_PARTICLES (25)
+                            self.pending_entity_events.lock().push(EntityEvent {
+                                unique_id,
+                                runtime_id,
+                                event_id: bedrock_protocol::packets::actor_event::EVENT_FIREWORK_PARTICLES,
+                                event_data: 0,
+                            });
+
+                            // PM `FireworkRocket::explode()` sounds
+                            for explosion in &explosions {
+                                let sound = if explosion.firework_type == 1 {
+                                    bedrock_protocol::packets::level_sound_event::LEVEL_SOUND_LARGE_BLAST
+                                } else {
+                                    bedrock_protocol::packets::level_sound_event::LEVEL_SOUND_BLAST
+                                };
+                                self.add_sound_at(sound, 0, position.x, position.y, position.z);
+                                if explosion.flicker {
+                                    self.add_sound_at(
+                                        bedrock_protocol::packets::level_sound_event::LEVEL_SOUND_TWINKLE,
+                                        0,
+                                        position.x,
+                                        position.y,
+                                        position.z,
+                                    );
+                                }
+                            }
+
+                            // PM `FireworkRocket::explode()` damage: force = ($explosionCount * 2) + 5
+                            let force = (explosions.len() as f32 * 2.0) + 5.0;
+                            self.pending_firework_blasts.lock().push(FireworkBlast {
+                                position,
+                                force,
+                                owner_runtime_id: data.owner_runtime_id,
+                            });
+                        }
                     }
                 }
                 crate::entity::EntityKind::Mob(_) => {
@@ -2535,6 +3206,15 @@ impl WorldState {
             .contains_key(&(chunk_x, chunk_z))
     }
 
+    /// True when a column already resides in any in-memory world cache
+    /// (`chunk_cache`, `chunk_object_cache`, or `loaded_columns`) without
+    /// triggering world generation.
+    pub fn is_chunk_warm(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        self.has_chunk_payload(chunk_x, chunk_z)
+            || self.has_chunk_cached(chunk_x, chunk_z)
+            || self.has_loaded_chunk(chunk_x, chunk_z)
+    }
+
     /// Block id for the random-tick pass: an edit first, then the loaded
     /// column's base terrain. `None` when the column was never streamed.
     ///
@@ -2590,10 +3270,10 @@ impl WorldState {
         // returned for this one stream — viewers that already hold the
         // chunk get the edit as an `UpdateBlockPacket`.)
         let version_at_read = self.chunk_version(chunk_x, chunk_z);
-        // One generation per column: `build_chunk` applies the edits, hands the
-        // column to the random-tick cache (a streamed chunk is a ticking chunk)
-        // and the caller only serializes it.
-        let column = self.build_chunk(chunk_x, chunk_z);
+        // One generation per column: share the cached `Arc<Chunk>` object with
+        // the Java bridge (and hand it to the random-tick cache), so whichever
+        // consumer asks first generates the column once.
+        let column = self.get_chunk_cached_shared(chunk_x, chunk_z);
         let dominant_biome = column.biomes[7 * 16 + 7];
         let payload = column.serialize_network_payload(dominant_biome);
 
@@ -2676,11 +3356,21 @@ impl WorldState {
     }
 
     /// Cached [`WorldState::get_chunk`]: the first request for a column
-    /// pays the generator (~18 ms) and stores the result (FIFO,
-    /// [`CHUNK_OBJECT_CACHE_CAP`] entries) so later Java players and the
-    /// background prefetch never regenerate it. Invalidated by
+    /// pays the generator and stores a shared `Arc<Chunk>` (FIFO,
+    /// [`CHUNK_OBJECT_CACHE_CAP`] entries) so later Java/Bedrock consumers and
+    /// the background prefetch never regenerate it. Invalidated by
     /// [`WorldState::set_block`].
     pub fn get_chunk_cached(&self, chunk_x: i32, chunk_z: i32) -> bedrock_world::chunk::Chunk {
+        (*self.get_chunk_cached_shared(chunk_x, chunk_z)).clone()
+    }
+
+    /// Shared [`Arc<Chunk>`] variant of [`WorldState::get_chunk_cached`] to
+    /// avoid cloning the column across cache hits.
+    pub fn get_chunk_cached_shared(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Arc<bedrock_world::chunk::Chunk> {
         if let Some(cached) = self
             .chunk_object_cache
             .lock()
@@ -2700,7 +3390,7 @@ impl WorldState {
 
         let mut cache = self.chunk_object_cache.lock();
         if self.chunk_version(chunk_x, chunk_z) != version_at_read {
-            return (*chunk).clone();
+            return chunk;
         }
         if !cache.entries.contains_key(&(chunk_x, chunk_z)) {
             cache.order.push_back((chunk_x, chunk_z));
@@ -2710,8 +3400,8 @@ impl WorldState {
                 }
             }
         }
-        cache.entries.insert((chunk_x, chunk_z), (*chunk).clone());
-        (*chunk).clone()
+        cache.entries.insert((chunk_x, chunk_z), Arc::clone(&chunk));
+        chunk
     }
 
     /// Uncached column build: base terrain plus persistent edits.
@@ -2721,8 +3411,36 @@ impl WorldState {
     /// allocation, so building a column for a client is also what makes it a
     /// ticking chunk, with no second generation.
     fn build_chunk(&self, chunk_x: i32, chunk_z: i32) -> Arc<Chunk> {
-        let mut chunk = self.generator.generate_chunk_object(chunk_x, chunk_z);
-        if let Some(edits) = self.edits.read().get(&(chunk_x, chunk_z)) {
+        let key = (chunk_x, chunk_z);
+        let provider = self.storage_provider();
+        let mut loaded_from_disk = false;
+        let mut chunk = None;
+
+        if let Some(provider) = &provider {
+            match provider.load_chunk(chunk_x, chunk_z) {
+                Ok(Some(record)) => {
+                    loaded_from_disk = true;
+                    self.disk_chunks.lock().insert(key);
+                    if self.hydrated_chunks.lock().insert(key) {
+                        self.hydrate_chunk_blobs(&record);
+                    }
+                    chunk = Some(record.chunk);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        world = %self.name,
+                        chunk_x,
+                        chunk_z,
+                        %error,
+                        "Could not read chunk from disk; regenerating"
+                    );
+                }
+            }
+        }
+
+        let mut chunk = chunk.unwrap_or_else(|| self.generator.generate_chunk_object(chunk_x, chunk_z));
+        if let Some(edits) = self.edits.read().get(&key) {
             for ((x, y, z), id) in edits.iter() {
                 chunk.set_block((*x & 15) as usize, *y, (*z & 15) as usize, *id);
             }
@@ -2741,7 +3459,131 @@ impl WorldState {
         }
         let chunk = Arc::new(chunk);
         self.remember_loaded_column(chunk_x, chunk_z, Arc::clone(&chunk));
+        if provider.is_some() && !loaded_from_disk {
+            // A freshly generated column must reach disk on the next save.
+            self.mark_chunk_dirty(chunk_x, chunk_z);
+        }
         chunk
+    }
+
+    /// Restores the container, furnace and entity blobs of a chunk read from
+    /// disk. Runs at most once per loaded chunk (`hydrated_chunks`): a later
+    /// cache eviction rebuilds blocks from disk but must not overwrite newer
+    /// in-memory inventories or entities.
+    fn hydrate_chunk_blobs(&self, record: &PersistedChunk) {
+        match crate::world_storage::decode_chunk_tiles(&record.tiles_blob) {
+            Ok(tiles) => {
+                for (pos, slots) in tiles.containers {
+                    self.redstone.restore_container_if_absent(pos, slots);
+                }
+                for (pos, state) in tiles.furnaces {
+                    self.restore_furnace_if_absent(pos, state);
+                }
+            }
+            Err(error) => tracing::warn!(
+                world = %self.name,
+                chunk_x = record.chunk_x,
+                chunk_z = record.chunk_z,
+                %error,
+                "Could not decode chunk tiles"
+            ),
+        }
+        match crate::world_storage::decode_chunk_entities(&record.entities_blob) {
+            Ok((entities, effects)) => {
+                for entity in entities {
+                    self.restore_entity(entity);
+                }
+                for (entity_id, list) in effects {
+                    self.restore_entity_effects(entity_id, list);
+                }
+            }
+            Err(error) => tracing::warn!(
+                world = %self.name,
+                chunk_x = record.chunk_x,
+                chunk_z = record.chunk_z,
+                %error,
+                "Could not decode chunk entities"
+            ),
+        }
+    }
+
+    /// Containers stored in `(chunk_x, chunk_z)`.
+    fn furnaces_in_chunk(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Vec<((i32, i32, i32), crate::survival::FurnaceState)> {
+        self.furnaces
+            .lock()
+            .iter()
+            .filter(|((x, _, z), _)| x >> 4 == chunk_x && z >> 4 == chunk_z)
+            .map(|(&pos, &state)| (pos, state))
+            .collect()
+    }
+
+    /// Restores a furnace timer unless the position is already tracked.
+    fn restore_furnace_if_absent(
+        &self,
+        pos: (i32, i32, i32),
+        state: crate::survival::FurnaceState,
+    ) {
+        self.furnaces.lock().entry(pos).or_insert(state);
+    }
+
+    /// Entities and active effects whose position falls in the chunk.
+    fn chunk_entities_snapshot(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> (Vec<crate::entity::Entity>, HashMap<i64, Vec<ActiveEffect>>) {
+        let entities: Vec<crate::entity::Entity> = self
+            .entities
+            .read()
+            .values()
+            .filter(|entity| {
+                (entity.position.x.floor() as i32) >> 4 == chunk_x
+                    && (entity.position.z.floor() as i32) >> 4 == chunk_z
+            })
+            .cloned()
+            .collect();
+        let effects = self.entity_effects.lock();
+        let mut out = HashMap::new();
+        for entity in &entities {
+            if let Some(list) = effects.get(&entity.unique_id) {
+                if !list.is_empty() {
+                    out.insert(entity.unique_id, list.clone());
+                }
+            }
+        }
+        (entities, out)
+    }
+
+    /// `World::addEntity()` without the spawn event: entities read from disk
+    /// already existed and must not fire `EntitySpawnEvent` on load.
+    fn restore_entity(&self, entity: crate::entity::Entity) -> bool {
+        let id = entity.unique_id;
+        let runtime = entity.runtime_id;
+        let mut entities = self.entities.write();
+        if entities.contains_key(&id) {
+            return false;
+        }
+        if entities.len() >= MAX_ENTITIES {
+            return false;
+        }
+        entities.insert(id, entity);
+        drop(entities);
+        // Keep the id allocator ahead of every restored entity.
+        self.next_entity_id
+            .fetch_max(id.saturating_add(1), std::sync::atomic::Ordering::SeqCst);
+        let _ = runtime;
+        true
+    }
+
+    /// Restores the active effects of an entity read from disk.
+    fn restore_entity_effects(&self, entity_id: i64, effects: Vec<ActiveEffect>) {
+        self.entity_effects
+            .lock()
+            .insert(entity_id, effects);
     }
 
     /// Stores a built column in the random-tick cache (FIFO,
@@ -2807,7 +3649,11 @@ impl WorldState {
     /// no tick left to deliver it).
     pub fn save(&self) -> std::io::Result<()> {
         self.queue_world_event(PendingWorldEvent::Saved);
-        self.save_to(std::path::Path::new("world.json"))
+        if self.is_persistent() {
+            self.save_to_disk()
+        } else {
+            self.save_to(Path::new("world.json"))
+        }
     }
 
     /// Applies a snapshot written by [`WorldState::save_to`].
@@ -3863,5 +4709,70 @@ mod tests {
         world.tick();
         assert!(world.take_pending_sounds().is_empty());
         assert_eq!(world.block_at(6, 80, 6), 0);
+    }
+
+    #[test]
+    fn chunk_payload_shares_object_cache_and_block_at_uses_loaded_columns() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct CountingFlat {
+            chunk_builds: AtomicUsize,
+            block_queries: AtomicUsize,
+        }
+
+        impl WorldGenerator for CountingFlat {
+            fn generator_type(&self) -> i32 {
+                1
+            }
+            fn name(&self) -> &'static str {
+                "counting-flat"
+            }
+            fn seed(&self) -> i64 {
+                0
+            }
+            fn spawn_position(&self) -> (i32, i32, i32) {
+                (0, 4, 0)
+            }
+            fn player_position(&self) -> (f32, f32, f32) {
+                (0.5, 4.0, 0.5)
+            }
+            fn block_at(&self, x: i32, y: i32, z: i32) -> u32 {
+                self.block_queries.fetch_add(1, AtomicOrdering::SeqCst);
+                FlatGenerator::new().block_at(x, y, z)
+            }
+            fn generate_chunk(&self, cx: i32, cz: i32) -> (u32, Vec<u8>) {
+                let c = self.generate_chunk_object(cx, cz);
+                c.serialize_network_payload(c.biomes[0])
+            }
+            fn generate_chunk_object(&self, cx: i32, cz: i32) -> Chunk {
+                self.chunk_builds.fetch_add(1, AtomicOrdering::SeqCst);
+                FlatGenerator::new().generate_chunk_object(cx, cz)
+            }
+            fn highest_block_at(&self, _x: i32, _z: i32) -> i32 {
+                3
+            }
+        }
+
+        let generator = Arc::new(CountingFlat {
+            chunk_builds: AtomicUsize::new(0),
+            block_queries: AtomicUsize::new(0),
+        });
+        let world = WorldState::new("world", generator.clone());
+        assert!(!world.is_chunk_warm(4, 5));
+
+        let _ = world.chunk_payload(4, 5);
+        assert_eq!(generator.chunk_builds.load(AtomicOrdering::SeqCst), 1);
+        assert!(world.has_chunk_cached(4, 5));
+        assert!(world.has_loaded_chunk(4, 5));
+        assert!(world.is_chunk_warm(4, 5));
+
+        // Java consumption shares the same cached Arc<Chunk> object.
+        let _ = world.get_chunk_cached(4, 5);
+        assert_eq!(generator.chunk_builds.load(AtomicOrdering::SeqCst), 1);
+
+        // `block_at` reads loaded columns directly without invoking `generator.block_at`.
+        let block = world.block_at(4 * 16 + 2, 3, 5 * 16 + 2);
+        assert_eq!(block, FlatGenerator::new().block_at(2, 3, 2));
+        assert_eq!(generator.block_queries.load(AtomicOrdering::SeqCst), 0);
     }
 }

@@ -40,6 +40,7 @@ pub mod player_list;
 pub mod set_actor_data;
 pub mod container_open;
 pub mod container_close;
+pub mod container_set_data;
 pub mod crafting_data;
 pub mod creative_content;
 pub mod interact;
@@ -77,7 +78,7 @@ pub use text::TextPacket;
 pub use available_commands::{AvailableCommandsPacket, CommandSpec};
 pub use boss_event::{BossBarColor, BossBarOverlay, BossEventPacket, BOSS_EVENT_PACKET_ID};
 pub use command_request::CommandRequestPacket;
-pub use actor_event::ActorEventPacket;
+pub use actor_event::{ActorEventPacket, EVENT_FIREWORK_PARTICLES};
 pub use inventory_content::InventoryContentPacket;
 pub use inventory_slot::InventorySlotPacket;
 pub use inventory_transaction::{
@@ -108,6 +109,7 @@ pub use set_actor_data::{
 };
 pub use container_open::ContainerOpenPacket;
 pub use container_close::ContainerClosePacket;
+pub use container_set_data::ContainerSetDataPacket;
 pub use crafting_data::{
     CraftingDataPacket, CraftingItemStack, CraftingRecipe, PotionContainerRecipe,
     PotionTypeRecipe, RecipeDescriptor, ShapedRecipe, ShapelessRecipe,
@@ -136,5 +138,6 @@ pub use level_event::{
     LEVEL_EVENT_BLOCK_STOP_BREAK, LEVEL_EVENT_PACKET_ID,
 };
 pub use level_sound_event::{
-    level_sound_event_wire, LEVEL_SOUND_EVENT_PACKET_ID, LEVEL_SOUND_PLACE,
+    level_sound_event_wire, LEVEL_SOUND_BLAST, LEVEL_SOUND_EVENT_PACKET_ID, LEVEL_SOUND_LARGE_BLAST,
+    LEVEL_SOUND_LAUNCH, LEVEL_SOUND_PLACE, LEVEL_SOUND_TWINKLE,
 };

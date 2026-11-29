@@ -118,6 +118,77 @@ impl OrePopulator {
         }
     }
 
+    pub fn new_vanilla_3d() -> Self {
+        Self {
+            ore_types: vec![
+                OreType {
+                    material: block_id::COAL_ORE,
+                    replaces: block_id::STONE,
+                    cluster_count: 20,
+                    cluster_size: 16,
+                    min_height: 0,
+                    max_height: 192,
+                },
+                OreType {
+                    material: block_id::IRON_ORE,
+                    replaces: block_id::STONE,
+                    cluster_count: 24,
+                    cluster_size: 8,
+                    min_height: -48,
+                    max_height: 72,
+                },
+                OreType {
+                    material: block_id::REDSTONE_ORE,
+                    replaces: block_id::STONE,
+                    cluster_count: 8,
+                    cluster_size: 7,
+                    min_height: -60,
+                    max_height: 16,
+                },
+                OreType {
+                    material: block_id::LAPIS_ORE,
+                    replaces: block_id::STONE,
+                    cluster_count: 3,
+                    cluster_size: 6,
+                    min_height: -32,
+                    max_height: 32,
+                },
+                OreType {
+                    material: block_id::GOLD_ORE,
+                    replaces: block_id::STONE,
+                    cluster_count: 4,
+                    cluster_size: 8,
+                    min_height: -60,
+                    max_height: 32,
+                },
+                OreType {
+                    material: block_id::DIAMOND_ORE,
+                    replaces: block_id::STONE,
+                    cluster_count: 4,
+                    cluster_size: 7,
+                    min_height: -60,
+                    max_height: 16,
+                },
+                OreType {
+                    material: block_id::DIRT,
+                    replaces: block_id::STONE,
+                    cluster_count: 10,
+                    cluster_size: 32,
+                    min_height: 0,
+                    max_height: 160,
+                },
+                OreType {
+                    material: block_id::GRAVEL,
+                    replaces: block_id::STONE,
+                    cluster_count: 8,
+                    cluster_size: 16,
+                    min_height: -48,
+                    max_height: 160,
+                },
+            ],
+        }
+    }
+
     pub fn populate<M: ChunkManager>(
         &self,
         world: &mut M,
@@ -192,7 +263,7 @@ impl OrePopulator {
                 for yy in start_y..=end_y {
                     let size_y = (yy as f64 + 0.5 - center_y) / radius;
                     let size_y_sq = size_y * size_y;
-                    if yy <= 0 || (size_x_sq + size_y_sq) >= 1.0 {
+                    if yy <= -63 || (size_x_sq + size_y_sq) >= 1.0 {
                         continue;
                     }
 
@@ -203,7 +274,11 @@ impl OrePopulator {
                             let hash =
                                 ((xx as i64) << 40) ^ ((zz as i64) << 20) ^ ((yy as i64) & 0xfffff);
                             if visited.insert(hash) {
-                                if world.get_block_at(xx, yy, zz) == ore_type.replaces {
+                                let current = world.get_block_at(xx, yy, zz);
+                                if current == ore_type.replaces
+                                    || (ore_type.replaces == block_id::STONE
+                                        && current == block_id::DEEPSLATE)
+                                {
                                     world.set_block_at(xx, yy, zz, ore_type.material);
                                 }
                             }

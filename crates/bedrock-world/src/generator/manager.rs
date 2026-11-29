@@ -58,7 +58,7 @@ impl ChunkManager3x3 {
 
 impl ChunkManager for ChunkManager3x3 {
     fn get_block_at(&self, x: i32, y: i32, z: i32) -> u32 {
-        if y < 0 || y >= 320 {
+        if y < -64 || y >= 320 {
             return block_id::AIR;
         }
         let cx = x >> 4;
@@ -74,7 +74,7 @@ impl ChunkManager for ChunkManager3x3 {
     }
 
     fn set_block_at(&mut self, x: i32, y: i32, z: i32, block: u32) {
-        if y < 0 || y >= 320 {
+        if y < -64 || y >= 320 {
             return;
         }
         let cx = x >> 4;
@@ -101,7 +101,7 @@ impl ChunkManager for ChunkManager3x3 {
 
 impl ChunkManager for Chunk {
     fn get_block_at(&self, x: i32, y: i32, z: i32) -> u32 {
-        if (0..16).contains(&x) && (0..16).contains(&z) && (0..320).contains(&y) {
+        if (0..16).contains(&x) && (0..16).contains(&z) && (-64..320).contains(&y) {
             self.get_block(x as usize, y, z as usize)
         } else {
             block_id::AIR
@@ -109,7 +109,7 @@ impl ChunkManager for Chunk {
     }
 
     fn set_block_at(&mut self, x: i32, y: i32, z: i32, block: u32) {
-        if (0..16).contains(&x) && (0..16).contains(&z) && (0..320).contains(&y) {
+        if (0..16).contains(&x) && (0..16).contains(&z) && (-64..320).contains(&y) {
             self.set_block(x as usize, y, z as usize, block);
         }
     }

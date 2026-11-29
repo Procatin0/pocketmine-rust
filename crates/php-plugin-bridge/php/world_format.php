@@ -182,6 +182,9 @@ namespace pocketmine\world\format {
         /** @var array<string, int> escrituras locales, clave `x:y:z` */
         private array $overrides = [];
 
+        /** @var array<string, int> escrituras locales de bioma, clave `x:y:z` */
+        private array $biomeOverrides = [];
+
         /** @var array<int, SubChunk> */
         private array $subChunkCache = [];
 
@@ -191,9 +194,28 @@ namespace pocketmine\world\format {
             string $payload = '',
             int $subchunks = 24,
             private int $chunkX = 0,
-            private int $chunkZ = 0
+            private int $chunkZ = 0,
+            private ?string $worldName = null,
+            ?int $hostChunkX = null,
+            ?int $hostChunkZ = null,
+            bool $populated = true
         ) {
             parent::__construct($payload, $subchunks);
+            if ($hostChunkX !== null) {
+                $this->chunkX = $hostChunkX;
+            }
+            if ($hostChunkZ !== null) {
+                $this->chunkZ = $hostChunkZ;
+            }
+            $this->populated = $populated;
+        }
+
+        private function isHostWired(): bool
+        {
+            return $this->worldName !== null
+                && $this->worldName !== ''
+                && class_exists(\pocketmine\runtime\Bridge::class)
+                && \pocketmine\runtime\Bridge::isActive();
         }
 
         public function getX(): int
@@ -217,10 +239,47 @@ namespace pocketmine\world\format {
             return $this->overrides[$x . ':' . $y . ':' . $z] ?? parent::getBlockStateId($x, $y, $z);
         }
 
-        /** Escritura local (snapshot): no llega al mundo nativo. */
+        /** Escritura local (snapshot) y writeback opcional al host si está enlazado a un mundo vivo. */
         public function setBlockStateId(int $x, int $y, int $z, int $block): void
         {
             $this->overrides[$x . ':' . $y . ':' . $z] = $block;
+            if ($this->isHostWired()) {
+                \pocketmine\runtime\Bridge::hostCall('chunk.set_block', [
+                    'world' => $this->worldName,
+                    'chunk_x' => $this->chunkX,
+                    'chunk_z' => $this->chunkZ,
+                    'x' => $x,
+                    'y' => $y,
+                    'z' => $z,
+                    'block_id' => $block,
+                    'state_id' => $block,
+                ]);
+            }
+        }
+
+        public function getBiomeId(int $x, int $y, int $z): int
+        {
+            return $this->biomeOverrides[$x . ':' . $y . ':' . $z] ?? parent::getBiomeId($x, $y, $z);
+        }
+
+        public function setBiomeId(int $x, int $y, int $z, int $biomeId): void
+        {
+            if ($x < 0 || $x > 15 || $z < 0 || $z > 15) {
+                throw new \InvalidArgumentException('x and z must be in the range 0-15');
+            }
+            if ($biomeId < 0 || $biomeId > 255) {
+                throw new \InvalidArgumentException('Biome id must be in the range 0..255');
+            }
+            $this->biomeOverrides[$x . ':' . $y . ':' . $z] = $biomeId;
+            if ($this->isHostWired()) {
+                \pocketmine\runtime\Bridge::hostCall('world.set_biome', [
+                    'world' => $this->worldName,
+                    'x' => ($this->chunkX << 4) + $x,
+                    'y' => $y,
+                    'z' => ($this->chunkZ << 4) + $z,
+                    'biome' => $biomeId,
+                ]);
+            }
         }
 
         /** ¿La capa local escribió algún bloque no aire en esta subsección? */
@@ -290,6 +349,14 @@ namespace pocketmine\world\format {
         public function setPopulated(bool $value = true): void
         {
             $this->populated = $value;
+            if ($this->isHostWired()) {
+                \pocketmine\runtime\Bridge::hostCall('chunk.set_populated', [
+                    'world' => $this->worldName,
+                    'chunk_x' => $this->chunkX,
+                    'chunk_z' => $this->chunkZ,
+                    'populated' => $value,
+                ]);
+            }
         }
 
         /** @return array<int, mixed> */
@@ -300,6 +367,16 @@ namespace pocketmine\world\format {
 
         public function getTile(int $x, int $y, int $z): mixed
         {
+            if ($this->worldName !== null && $this->worldName !== '' && class_exists(\pocketmine\Server::class, false)) {
+                try {
+                    return \pocketmine\Server::getInstance()
+                        ->getWorldManager()
+                        ->getWorldByName($this->worldName)
+                        ?->getTileAt(($this->chunkX << 4) + $x, $y, ($this->chunkZ << 4) + $z);
+                } catch (\Throwable) {
+                    return null;
+                }
+            }
             return null;
         }
 

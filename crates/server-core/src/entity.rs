@@ -331,6 +331,25 @@ pub struct Mob {
     pub ai: MobAi,
 }
 
+/// One firework explosion layer, mirroring PM `FireworkRocketExplosion`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FireworkExplosion {
+    pub firework_type: u8,
+    pub colors: Vec<u8>,
+    pub fade_colors: Vec<u8>,
+    pub flicker: bool,
+    pub trail: bool,
+}
+
+/// Simulation and network data of a `FireworkRocket` entity (PM `object\FireworkRocket`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FireworkRocketData {
+    pub max_flight_time_ticks: u32,
+    pub explosions: Vec<FireworkExplosion>,
+    pub metadata_tag_bytes: Vec<u8>,
+    pub owner_runtime_id: u64,
+}
+
 /// What an entity is the simulation of.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntityKind {
@@ -361,6 +380,8 @@ pub enum EntityKind {
     },
     /// Any `Living` / `Mob` subclass.
     Mob(Mob),
+    /// `FireworkRocket` (`minecraft:fireworks_rocket`).
+    FireworkRocket(FireworkRocketData),
 }
 
 /// One live entity. `unique_id` is `Entity::getId()`, `runtime_id` the
@@ -402,12 +423,33 @@ impl Entity {
         motion: Vector3f,
         owner: impl Into<String>,
     ) -> Self {
+        Self::item_with_delay(
+            unique_id,
+            runtime_id,
+            position,
+            item,
+            motion,
+            owner,
+            ITEM_PICKUP_DELAY,
+        )
+    }
+
+    /// `new ItemEntity(...)` with an explicit pickup delay (e.g. 40 ticks for player drops).
+    pub fn item_with_delay(
+        unique_id: i64,
+        runtime_id: u64,
+        position: Vector3f,
+        item: ItemStack,
+        motion: Vector3f,
+        owner: impl Into<String>,
+        pickup_delay: i32,
+    ) -> Self {
         Self {
             unique_id,
             runtime_id,
             kind: EntityKind::Item {
                 item,
-                pickup_delay: ITEM_PICKUP_DELAY,
+                pickup_delay,
                 despawn_delay: ITEM_DESPAWN_TICKS,
                 owner: owner.into(),
             },
@@ -578,6 +620,34 @@ impl Entity {
         }
     }
 
+    /// `new FireworkRocket(...)` (PM `object\FireworkRocket`).
+    pub fn firework_rocket(
+        unique_id: i64,
+        runtime_id: u64,
+        position: Vector3f,
+        motion: Vector3f,
+        yaw: f32,
+        pitch: f32,
+        data: FireworkRocketData,
+    ) -> Self {
+        Self {
+            unique_id,
+            runtime_id,
+            kind: EntityKind::FireworkRocket(data),
+            position,
+            motion,
+            yaw,
+            pitch,
+            head_yaw: yaw,
+            on_ground: false,
+            fall_distance: 0.0,
+            landed_fall_distance: 0.0,
+            ticks_lived: 0,
+            name_tag: String::new(),
+            closed: false,
+        }
+    }
+
     /// `getInitialSizeInfo()`: the type table entry, or the item/falling-block
     /// defaults when the type is unknown.
     pub fn size(&self) -> EntitySize {
@@ -594,6 +664,7 @@ impl Entity {
             EntityKind::Mob(mob) => entity_types::lookup(mob.type_id)
                 .map(|t| EntitySize::new(t.height, t.width))
                 .unwrap_or_else(|| EntitySize::new(1.8, 0.6)),
+            EntityKind::FireworkRocket(_) => EntitySize::new(0.25, 0.25),
         }
     }
 
@@ -617,6 +688,7 @@ impl Entity {
             EntityKind::PrimedTnt { .. } => "minecraft:tnt",
             EntityKind::ExperienceOrb { .. } => "minecraft:xp_orb",
             EntityKind::Mob(mob) => mob.type_id,
+            EntityKind::FireworkRocket(_) => "minecraft:fireworks_rocket",
         }
     }
 
@@ -708,6 +780,15 @@ impl Entity {
                 15,
                 MetadataValue::Int(*value),
             )),
+            EntityKind::FireworkRocket(data) => {
+                if !data.metadata_tag_bytes.is_empty() {
+                    // `EntityMetadataProperties::FIREWORK_ITEM = 16`.
+                    metadata.push(MetadataEntry::new(
+                        16,
+                        MetadataValue::CompoundTag(data.metadata_tag_bytes.clone()),
+                    ));
+                }
+            }
             _ => {}
         }
         metadata
@@ -1201,7 +1282,12 @@ pub fn pseudo_random(seed: u64) -> f32 {
 /// `World::dropItem()`'s item for a broken block: `$block->asItem()`, i.e.
 /// the block's own item form (`data/block_id_to_item_id_map.json`).
 pub fn block_item(block_id: u32) -> Option<ItemStack> {
-    let name = block_states::state_name(block_id)?;
+    item_for_block_name(block_states::state_name(block_id)?)
+}
+
+/// `Block::asItem()` for a block name (without the `minecraft:` prefix, as
+/// `block_states::state_name` returns it).
+pub fn item_for_block_name(name: &str) -> Option<ItemStack> {
     let item_name = block_item_name(name)?;
     let network_id = crate::inventory::item_network_id(item_name)?;
     Some(ItemStack {

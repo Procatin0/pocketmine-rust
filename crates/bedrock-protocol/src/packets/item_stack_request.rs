@@ -81,6 +81,8 @@ pub const fn action_inner_type(action_type: u32) -> u8 {
 /// (`ContainerUIIds`). They are *not* window ids: they must be translated
 /// before touching an inventory (see `crafting::container_slot`).
 pub const UI_ANVIL_INPUT: u8 = 0;
+pub const UI_ANVIL_MATERIAL: u8 = 1;
+pub const UI_ANVIL_RESULT: u8 = 2;
 pub const UI_ARMOR: u8 = 6;
 /// Chests, dispensers, droppers and hoppers address their slots with this id
 /// (PocketMine `ContainerUIIds::LEVEL_ENTITY`).

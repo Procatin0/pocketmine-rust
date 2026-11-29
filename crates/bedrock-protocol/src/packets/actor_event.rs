@@ -7,6 +7,9 @@ pub const EVENT_DEATH_ANIMATION: u8 = 3;
 /// takes damage (PocketMine `EntityDamageEvent` -> `ActorEventPacket(HURT)`).
 pub const EVENT_HURT: u8 = 2;
 
+/// `ActorEvent::FIREWORK_PARTICLES`, particle burst for fireworks rockets (PM `FireworkParticlesAnimation`).
+pub const EVENT_FIREWORK_PARTICLES: u8 = 25;
+
 /// Packet ID 0x1B (27): ActorEventPacket.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ActorEventPacket {
