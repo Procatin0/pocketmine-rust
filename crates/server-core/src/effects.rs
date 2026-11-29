@@ -245,6 +245,120 @@ pub fn has(effects: &[PotionEffect], id: u32) -> bool {
     effects.iter().any(|effect| effect.id == id)
 }
 
+/// PM `Effect::getColor()` for the potion particle tint.
+const fn effect_color(id: u32) -> (u8, u8, u8) {
+    match id {
+        SPEED => (0x7c, 0xaf, 0xc6),
+        SLOWNESS => (0x5a, 0x6c, 0x81),
+        HASTE => (0xd9, 0xc0, 0x43),
+        MINING_FATIGUE => (0x4a, 0x42, 0x17),
+        STRENGTH => (0x93, 0x24, 0x23),
+        INSTANT_HEALTH => (0xf8, 0x24, 0x23),
+        INSTANT_DAMAGE => (0x43, 0x0a, 0x09),
+        JUMP_BOOST => (0x22, 0xff, 0x4c),
+        NAUSEA => (0x55, 0x1d, 0x4a),
+        REGENERATION => (0xcd, 0x5c, 0xab),
+        RESISTANCE => (0x99, 0x45, 0x3a),
+        FIRE_RESISTANCE => (0xe4, 0x9a, 0x3a),
+        WATER_BREATHING => (0x2e, 0x52, 0x99),
+        INVISIBILITY => (0x7f, 0x83, 0x92),
+        BLINDNESS => (0x1f, 0x1f, 0x23),
+        NIGHT_VISION => (0x1f, 0x1f, 0xa1),
+        HUNGER => (0x58, 0x76, 0x53),
+        WEAKNESS => (0x48, 0x4d, 0x48),
+        POISON | FATAL_POISON => (0x4e, 0x93, 0x31),
+        WITHER => (0x35, 0x2a, 0x27),
+        HEALTH_BOOST => (0xf8, 0x7d, 0x23),
+        ABSORPTION => (0x25, 0x52, 0xa5),
+        SATURATION => (0xf8, 0x24, 0x23),
+        LEVITATION => (0xce, 0xff, 0xff),
+        CONDUIT_POWER => (0x1d, 0xc2, 0xd1),
+        DARKNESS => (0x29, 0x27, 0x21),
+        _ => (0xff, 0xff, 0xff),
+    }
+}
+
+/// PM `SplashPotion::onHit()`: the splash particle event data is the mixed
+/// ARGB color of the potion effects (water uses `DEFAULT_COLOR` 0x385dc6).
+pub fn potion_color(meta: i32) -> i32 {
+    let effects = potion_effects(meta);
+    if effects.is_empty() {
+        return 0xFF38_5DC6u32 as i32;
+    }
+    let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
+    for effect in effects {
+        let (er, eg, eb) = effect_color(effect.id);
+        // `onHit()` pushes one color per effect level before `Color::mix`.
+        for _ in 0..=effect.amplifier {
+            r += u32::from(er);
+            g += u32::from(eg);
+            b += u32::from(eb);
+            count += 1;
+        }
+    }
+    let argb = 0xFF00_0000 | ((r / count) << 16) | ((g / count) << 8) | (b / count);
+    argb as i32
+}
+
+/// One effect produced by a splash potion or an area-effect cloud: the
+/// instance to add plus the `potency` the vanilla code uses for instant
+/// effects (timed effects already carry their scaled duration).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppliedEffect {
+    pub effect: PotionEffect,
+    pub potency: f32,
+}
+
+/// PM `SplashPotion::onHit()`: timed effects last `0.75 * distance` of the
+/// potion duration (dropped when under one second); instant effects get the
+/// raw distance multiplier as potency.
+pub fn splash_effects(meta: i32, distance_multiplier: f32) -> Vec<AppliedEffect> {
+    let multiplier = distance_multiplier.clamp(0.0, 1.0);
+    potion_effects(meta)
+        .into_iter()
+        .filter_map(|effect| {
+            if effect.is_instant() {
+                return Some(AppliedEffect {
+                    effect,
+                    potency: multiplier,
+                });
+            }
+            let duration = (effect.duration as f32 * 0.75 * multiplier).round() as i32;
+            (duration >= 20).then_some(AppliedEffect {
+                effect: PotionEffect {
+                    duration,
+                    ..effect
+                },
+                potency: 1.0,
+            })
+        })
+        .collect()
+}
+
+/// PM `AreaEffectCloud::entityBaseTick()`: timed effects are quartered and
+/// reapplied every 40 ticks; instant effects use potency `0.5`.
+pub fn cloud_effects(meta: i32) -> Vec<AppliedEffect> {
+    potion_effects(meta)
+        .into_iter()
+        .map(|effect| {
+            if effect.is_instant() {
+                AppliedEffect {
+                    effect,
+                    potency: 0.5,
+                }
+            } else {
+                AppliedEffect {
+                    effect: PotionEffect {
+                        duration: (effect.duration as f32 / 4.0).round() as i32,
+                        ..effect
+                    },
+                    potency: 1.0,
+                }
+            }
+        })
+        .collect()
+}
+
 /// Ticks between the periodic pulses of an effect.
 ///
 /// PM `PoisonEffect::getApplyInterval` is `25 >> amplifier`,
@@ -307,6 +421,45 @@ mod tests {
         assert!((attack_damage_bonus(&weakness) + 8.0).abs() < 1e-6);
         let resistance = [PotionEffect::new(RESISTANCE, 100, 2)];
         assert!((resistance_reduction(&resistance) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn splash_scales_timed_duration_and_instant_potency() {
+        let effects = splash_effects(14, 0.5);
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect.id, SPEED);
+        assert_eq!(effects[0].effect.duration, 1350);
+        assert_eq!(effects[0].potency, 1.0);
+
+        let instant = splash_effects(21, 0.5);
+        assert_eq!(instant.len(), 1);
+        assert!(instant[0].effect.is_instant());
+        assert_eq!(instant[0].potency, 0.5);
+
+        assert!(splash_effects(14, 0.0).is_empty(), "under one second");
+    }
+
+    #[test]
+    fn splash_color_mixes_effect_colors_and_falls_back_to_water() {
+        assert_eq!(potion_color(14), 0xFF7C_AFC6u32 as i32);
+        assert_eq!(potion_color(0), 0xFF38_5DC6u32 as i32);
+
+        // Slowness IV (4 parts 0x5a6c81) + Resistance III (3 parts 0x99453a).
+        let mixed = potion_color(37) as u32;
+        assert_eq!((mixed >> 16) & 0xff, (4 * 0x5a + 3 * 0x99) / 7);
+        assert_eq!((mixed >> 8) & 0xff, (4 * 0x6c + 3 * 0x45) / 7);
+        assert_eq!(mixed & 0xff, (4 * 0x81 + 3 * 0x3a) / 7);
+    }
+
+    #[test]
+    fn cloud_quarters_duration_and_halves_instant_potency() {
+        let effects = cloud_effects(14);
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect.duration, 900);
+
+        let instant = cloud_effects(23);
+        assert!(instant[0].effect.is_instant());
+        assert_eq!(instant[0].potency, 0.5);
     }
 
     #[test]

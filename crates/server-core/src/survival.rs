@@ -680,7 +680,9 @@ pub fn projectile_for_item(item: &ItemStack) -> Option<(crate::entity::Projectil
         "egg" => Some((ProjectileKind::Egg, 0.0, 1.5)),
         "ender_pearl" => Some((ProjectileKind::EnderPearl, 0.0, 1.5)),
         "experience_bottle" => Some((ProjectileKind::ExperienceBottle, 0.0, 1.5)),
-        "splash_potion" => Some((ProjectileKind::SplashPotion, 0.0, 1.5)),
+        "splash_potion" | "lingering_potion" => {
+            Some((ProjectileKind::SplashPotion, 0.0, 1.5))
+        }
         "trident" => Some((ProjectileKind::Trident, 8.0, 2.5)),
         _ => None,
     }

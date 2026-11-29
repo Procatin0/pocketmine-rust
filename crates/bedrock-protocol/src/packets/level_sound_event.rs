@@ -59,6 +59,9 @@ pub const LEVEL_SOUND_LARGE_BLAST: &str = "large.blast";
 /// `LevelSoundEvent::TWINKLE` (PM `FireworkCrackleSound`).
 pub const LEVEL_SOUND_TWINKLE: &str = "twinkle";
 
+/// `LevelSoundEvent::GLASS` (PM `PotionSplashSound`).
+pub const LEVEL_SOUND_GLASS: &str = "glass";
+
 /// Encodes a `LevelSoundEventPacket` payload for a non-actor sound.
 pub fn level_sound_event_wire(sound: &str, x: f32, y: f32, z: f32, extra_data: i32) -> Vec<u8> {
     level_sound_actor_event_wire(sound, x, y, z, extra_data, ":", -1)

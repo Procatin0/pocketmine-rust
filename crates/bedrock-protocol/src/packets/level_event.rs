@@ -19,6 +19,9 @@ pub const LEVEL_EVENT_PACKET_ID: u32 = 0x19;
 /// `LevelEvent::PARTICLE_DESTROY_BLOCK` (2001).
 /// Spawns block destruction particles and plays block break sound at position.
 pub const LEVEL_EVENT_PARTICLE_DESTROY_BLOCK: i32 = 2001;
+/// `LevelEvent::PARTICLE_SPLASH` (2002): potion splash particles. The event
+/// data is the ARGB color (PM `PotionSplashParticle`).
+pub const LEVEL_EVENT_PARTICLE_POTION_SPLASH: i32 = 2002;
 /// `LevelEvent::PARTICLE_PUNCH_BLOCK` (2014).
 pub const LEVEL_EVENT_PARTICLE_PUNCH_BLOCK: i32 = 2014;
 /// `LevelEvent::BLOCK_START_BREAK`.

@@ -47,6 +47,9 @@ pub const FLAG_IGNITED: i64 = 1 << 10;
 /// `EntityMetadataFlags::CAN_SHOW_NAMETAG` / `ALWAYS_SHOW_NAMETAG`.
 pub const FLAG_CAN_SHOW_NAMETAG: i64 = 1 << 14;
 pub const FLAG_ALWAYS_SHOW_NAMETAG: i64 = 1 << 15;
+
+/// `EntityMetadataFlags::LINGER`: a splash potion that will spawn a cloud.
+pub const FLAG_LINGER: i64 = 1 << 57;
 /// `Living::MAX_DEAD_TICKS`: how long the death animation plays before the
 /// entity is removed from the world.
 pub const MAX_DEAD_TICKS: i32 = 20;
@@ -269,6 +272,15 @@ impl ProjectileKind {
     }
 }
 
+/// Potion data carried by a thrown splash/lingering potion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PotionProjectile {
+    /// Bedrock potion metadata (`minecraft:potion` item meta).
+    pub potion_meta: i32,
+    /// PM `SplashPotion::willLinger()`: create an area-effect cloud on hit.
+    pub linger: bool,
+}
+
 /// `Projectile` state (`src/entity/projectile/Projectile.php`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projectile {
@@ -286,6 +298,8 @@ pub struct Projectile {
     pub stuck: bool,
     /// `Arrow::$pickupMode` (0 none, 1 any, 2 creative only).
     pub pickup_mode: i32,
+    /// Potion metadata for `SplashPotion`; `None` for every other projectile.
+    pub potion: Option<PotionProjectile>,
 }
 
 /// Deterministic wander state added on top of PM `Mob` (which has no AI).
@@ -515,6 +529,7 @@ impl Entity {
                 critical,
                 stuck: false,
                 pickup_mode: 1,
+                potion: None,
             }),
             position,
             motion,
@@ -528,6 +543,14 @@ impl Entity {
             name_tag: String::new(),
             closed: false,
         }
+    }
+
+    /// Carries the potion metadata of a splash/lingering potion projectile.
+    pub fn with_potion(mut self, potion: PotionProjectile) -> Self {
+        if let EntityKind::Projectile(projectile) = &mut self.kind {
+            projectile.potion = Some(potion);
+        }
+        self
     }
 
     /// `new <MobClass>(Location)` for any type in [`crate::entity_types`].
@@ -731,6 +754,9 @@ impl Entity {
             if projectile.critical {
                 flags |= FLAG_CRITICAL;
             }
+            if projectile.potion.is_some_and(|potion| potion.linger) {
+                flags |= FLAG_LINGER;
+            }
         }
         if matches!(self.kind, EntityKind::PrimedTnt { .. }) {
             flags |= FLAG_IGNITED;
@@ -762,6 +788,14 @@ impl Entity {
                     metadata.push(MetadataEntry::new(
                         17,
                         MetadataValue::Long(projectile.owner_runtime_id as i64),
+                    ));
+                }
+                if let Some(potion) = projectile.potion {
+                    // `SplashPotion::syncNetworkData()`:
+                    // `POTION_AUX_VALUE = 60` plus the `LINGER` generic flag.
+                    metadata.push(MetadataEntry::new(
+                        60,
+                        MetadataValue::Short(potion.potion_meta as i16),
                     ));
                 }
             }
@@ -1193,6 +1227,14 @@ impl Entity {
         }
     }
 
+    /// Potion metadata of a splash/lingering potion projectile.
+    pub fn projectile_potion(&self) -> Option<PotionProjectile> {
+        match &self.kind {
+            EntityKind::Projectile(projectile) => projectile.potion,
+            _ => None,
+        }
+    }
+
     /// `Projectile::getResultDamage()` (speed-scaled) for the current tick.
     pub fn projectile_damage(&self) -> f32 {
         let EntityKind::Projectile(projectile) = &self.kind else {
@@ -1531,6 +1573,45 @@ mod tests {
             mob.mob_tick(false);
         }
         assert!(mob.closed);
+    }
+
+    #[test]
+    fn splash_potion_metadata_carries_aux_value_and_linger_flag() {
+        let splash = Entity::projectile(
+            1,
+            2,
+            ProjectileKind::SplashPotion,
+            Vector3f::new(0.5, 64.0, 0.5),
+            Vector3f::new(0.0, 0.0, 1.0),
+            "Steve",
+            7,
+            0.0,
+            false,
+        )
+        .with_potion(PotionProjectile {
+            potion_meta: 14,
+            linger: true,
+        });
+        let metadata = splash.metadata();
+        assert!(metadata
+            .iter()
+            .any(|entry| entry.key == 60 && entry.value == MetadataValue::Short(14)));
+        let flags = metadata
+            .iter()
+            .find(|entry| entry.key == 0)
+            .and_then(|entry| match entry.value {
+                MetadataValue::Long(flags) => Some(flags),
+                _ => None,
+            })
+            .expect("flags");
+        assert_ne!(flags & FLAG_LINGER, 0);
+        assert_eq!(
+            splash.projectile_potion(),
+            Some(PotionProjectile {
+                potion_meta: 14,
+                linger: true,
+            })
+        );
     }
 
     #[test]

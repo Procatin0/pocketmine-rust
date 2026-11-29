@@ -218,6 +218,11 @@ enum EntityKindDto {
         stuck: bool,
         #[serde(default)]
         pickup_mode: i32,
+        /// `Some` for a splash/lingering potion (PM `SplashPotion`).
+        #[serde(default)]
+        potion_meta: Option<i32>,
+        #[serde(default)]
+        linger: bool,
     },
     PrimedTnt {
         fuse: i32,
@@ -359,6 +364,8 @@ impl From<&Entity> for EntityDto {
                 critical: p.critical,
                 stuck: p.stuck,
                 pickup_mode: p.pickup_mode,
+                potion_meta: p.potion.map(|potion| potion.potion_meta),
+                linger: p.potion.is_some_and(|potion| potion.linger),
             },
             EntityKind::PrimedTnt {
                 fuse,
@@ -443,6 +450,8 @@ impl TryFrom<EntityDto> for Entity {
                 critical,
                 stuck,
                 pickup_mode,
+                potion_meta,
+                linger,
             } => {
                 let kind = ProjectileKind::from_network_type_id(&projectile_kind)
                     .ok_or_else(|| format!("unknown projectile kind '{projectile_kind}'"))?;
@@ -454,6 +463,12 @@ impl TryFrom<EntityDto> for Entity {
                     critical,
                     stuck,
                     pickup_mode,
+                    potion: potion_meta.map(|potion_meta| {
+                        crate::entity::PotionProjectile {
+                            potion_meta,
+                            linger,
+                        }
+                    }),
                 })
             }
             EntityKindDto::PrimedTnt {

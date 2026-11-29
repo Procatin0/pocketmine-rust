@@ -1613,7 +1613,21 @@ fn eject(world: &WorldState, pos: Pos, id: u32, name: &str) {
     );
     if name == "dispenser" {
         if let Some(kind) = projectile_for(item.network_id) {
-            world.spawn_projectile(kind, origin, motion, "Dispenser", 0, 0.0, false);
+            if kind == crate::entity::ProjectileKind::SplashPotion {
+                let linger = is_item(item.network_id, "lingering_potion");
+                world.spawn_potion_projectile(
+                    origin,
+                    motion,
+                    "Dispenser",
+                    0,
+                    crate::entity::PotionProjectile {
+                        potion_meta: item.meta as i32,
+                        linger,
+                    },
+                );
+            } else {
+                world.spawn_projectile(kind, origin, motion, "Dispenser", 0, 0.0, false);
+            }
             return;
         }
         if is_item(item.network_id, "tnt") {

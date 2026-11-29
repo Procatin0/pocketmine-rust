@@ -297,6 +297,15 @@ pub struct WorldState {
     /// against players (the world does not know sessions) and applies damage.
     pending_projectile_hits: Mutex<Vec<ProjectileHit>>,
     pending_projectile_damage: Mutex<Vec<PendingProjectileDamage>>,
+    /// Splash potions that hit a block or mob this tick (immediate area
+    /// effects).
+    pending_potion_splashes: Mutex<Vec<PotionSplash>>,
+    /// Live `AreaEffectCloud`s created by lingering potions.
+    lingering_clouds: Mutex<Vec<LingeringCloud>>,
+    /// Next cloud id (used by `SessionManager` for per-victim immunity).
+    next_cloud_id: Mutex<u64>,
+    /// Cloud applications queued by the world tick for `SessionManager`.
+    pending_cloud_pulses: Mutex<Vec<CloudPulse>>,
     /// Explosions (primed TNT) queued by the tick, with their block damage
     /// already applied; `SessionManager` applies player damage.
     pending_explosions: Mutex<Vec<Explosion>>,
@@ -452,6 +461,39 @@ pub struct ProjectileHit {
     pub ticks_lived: u32,
     /// `Projectile::despawnsOnEntityHit()`: arrows stay, the rest vanish.
     pub despawns_on_hit: bool,
+    /// Potion metadata when this segment belongs to a splash/lingering potion.
+    pub potion: Option<crate::entity::PotionProjectile>,
+}
+
+/// A splash potion that hit a block or a mob. `SessionManager` resolves the
+/// affected players (the world does not own sessions) and, for a lingering
+/// potion, registers the area-effect cloud.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PotionSplash {
+    pub position: Vector3f,
+    pub potion: crate::entity::PotionProjectile,
+}
+
+/// One `AreaEffectCloud` application tick. `SessionManager` applies the
+/// effects to every player inside `radius`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CloudPulse {
+    pub cloud_id: u64,
+    pub age: i32,
+    pub position: Vector3f,
+    pub potion_meta: i32,
+    pub radius: f32,
+}
+
+/// PM `AreaEffectCloud` state: radius 3 shrinking to 0 over 600 ticks and
+/// checking for victims every 10 ticks.
+#[derive(Debug, Clone, Copy)]
+struct LingeringCloud {
+    id: u64,
+    position: Vector3f,
+    potion_meta: i32,
+    age: i32,
+    radius: f32,
 }
 
 /// A primed TNT explosion queued by the entity tick.
@@ -646,6 +688,10 @@ impl WorldState {
             pending_entity_deaths: Mutex::new(Vec::new()),
             pending_projectile_hits: Mutex::new(Vec::new()),
             pending_projectile_damage: Mutex::new(Vec::new()),
+            pending_potion_splashes: Mutex::new(Vec::new()),
+            lingering_clouds: Mutex::new(Vec::new()),
+            next_cloud_id: Mutex::new(1),
+            pending_cloud_pulses: Mutex::new(Vec::new()),
             pending_explosions: Mutex::new(Vec::new()),
             pending_firework_blasts: Mutex::new(Vec::new()),
             pending_level_events: Mutex::new(Vec::new()),
@@ -2078,6 +2124,110 @@ impl WorldState {
         ))
     }
 
+    /// Same as [`Self::spawn_projectile`] for a splash/lingering potion,
+    /// carrying the Bedrock potion metadata the impact resolver needs.
+    pub fn spawn_potion_projectile(
+        &self,
+        position: Vector3f,
+        motion: Vector3f,
+        owner: &str,
+        owner_runtime_id: u64,
+        potion: crate::entity::PotionProjectile,
+    ) -> Option<i64> {
+        if self.entities.read().len() >= MAX_ENTITIES {
+            return None;
+        }
+        let (unique_id, runtime_id) = self.next_entity_ids();
+        self.spawn_entity(
+            crate::entity::Entity::projectile(
+                unique_id,
+                runtime_id,
+                crate::entity::ProjectileKind::SplashPotion,
+                position,
+                motion,
+                owner,
+                owner_runtime_id,
+                0.0,
+                false,
+            )
+            .with_potion(potion),
+        )
+    }
+
+    /// PM `SplashPotion::onHit()` + `new AreaEffectCloud(...)` for a lingering
+    /// potion: the cloud lives in the world tick and queues one
+    /// [`CloudPulse`] every 10 ticks (victim immunity is per-player).
+    pub fn spawn_lingering_cloud(&self, position: Vector3f, potion_meta: i32) {
+        let center = Vector3f::new(
+            position.x.floor() + 0.5,
+            position.y.floor() + 0.5,
+            position.z.floor() + 0.5,
+        );
+        self.add_level_event_at(
+            bedrock_protocol::packets::level_event::LEVEL_EVENT_PARTICLE_POTION_SPLASH,
+            crate::effects::potion_color(potion_meta),
+            center.x,
+            center.y,
+            center.z,
+        );
+        let cloud_id = {
+            let mut next = self.next_cloud_id.lock();
+            let id = *next;
+            *next += 1;
+            id
+        };
+        self.lingering_clouds.lock().push(LingeringCloud {
+            id: cloud_id,
+            position: center,
+            potion_meta,
+            age: 0,
+            radius: 3.0,
+        });
+    }
+
+    /// Advances every lingering cloud and queues its effect applications.
+    fn tick_lingering_clouds(&self) {
+        let mut clouds = self.lingering_clouds.lock();
+        if clouds.is_empty() {
+            return;
+        }
+        let mut pulses = Vec::new();
+        let mut particles = Vec::new();
+        clouds.retain_mut(|cloud| {
+            cloud.age += 1;
+            cloud.radius = 3.0 - (3.0 * cloud.age as f32 / 600.0);
+            if cloud.radius < 0.5 || cloud.age > 600 {
+                return false;
+            }
+            // `AreaEffectCloud::UPDATE_DELAY`: check every 10 ticks. The
+            // per-victim 40-tick immunity lives in `SessionManager`.
+            if cloud.age % 10 == 0 {
+                pulses.push(CloudPulse {
+                    cloud_id: cloud.id,
+                    age: cloud.age,
+                    position: cloud.position,
+                    potion_meta: cloud.potion_meta,
+                    radius: cloud.radius,
+                });
+                particles.push((cloud.position, crate::effects::potion_color(cloud.potion_meta)));
+            }
+            true
+        });
+        drop(clouds);
+        for (position, color) in particles {
+            self.add_level_event_at(
+                bedrock_protocol::packets::level_event::LEVEL_EVENT_PARTICLE_POTION_SPLASH,
+                color,
+                position.x,
+                position.y,
+                position.z,
+            );
+        }
+        if !pulses.is_empty() {
+            self.pending_cloud_pulses.lock().extend(pulses);
+        }
+    }
+
     /// `new PrimedTNT($location)`: `fuse` ticks until the explosion.
     pub fn spawn_primed_tnt(&self, position: Vector3f, fuse: i32) -> Option<i64> {
         if self.entities.read().len() >= MAX_ENTITIES {
@@ -2301,6 +2451,16 @@ impl WorldState {
         std::mem::take(&mut *self.pending_projectile_damage.lock())
     }
 
+    /// Drains the splash potions that hit a block or mob this tick.
+    pub fn take_potion_splashes(&self) -> Vec<PotionSplash> {
+        std::mem::take(&mut *self.pending_potion_splashes.lock())
+    }
+
+    /// Drains the area-effect cloud applications queued this tick.
+    pub fn take_cloud_pulses(&self) -> Vec<CloudPulse> {
+        std::mem::take(&mut *self.pending_cloud_pulses.lock())
+    }
+
     /// Drains the explosions produced by primed TNT.
     pub fn take_explosions(&self) -> Vec<Explosion> {
         std::mem::take(&mut *self.pending_explosions.lock())
@@ -2488,6 +2648,7 @@ impl WorldState {
         // pass. Effects belong to the world map (see `entity_effects`), so the
         // pass is independent of the entity lock below.
         self.tick_entity_effects();
+        self.tick_lingering_clouds();
         let mut entities = self.entities.write();
         if entities.is_empty() {
             return Vec::new();
@@ -2656,6 +2817,13 @@ impl WorldState {
                     }
                 }
                 crate::entity::EntityKind::Projectile(_) => {
+                    let potion = entity.projectile_potion();
+                    if potion.is_some() && collided && !entity.closed {
+                        self.pending_potion_splashes.lock().push(PotionSplash {
+                            position: entity.position,
+                            potion: potion.expect("checked above"),
+                        });
+                    }
                     if entity.projectile_stuck() {
                         // `Arrow::entityBaseTick()`: a stuck arrow despawns
                         // after 1200 ticks (60 s).
@@ -2666,7 +2834,10 @@ impl WorldState {
                     }
                     // `Projectile::move()` traced a segment this tick: the
                     // manager resolves it against players.
-                    if projectile_damage > 0.0 && entity.position != before {
+                    if !collided
+                        && (projectile_damage > 0.0 || potion.is_some())
+                        && entity.position != before
+                    {
                         segments.push(ProjectileHit {
                             unique_id: id,
                             runtime_id: entity.runtime_id,
@@ -2676,6 +2847,7 @@ impl WorldState {
                             owner_runtime_id: entity.projectile_owner_runtime_id(),
                             ticks_lived,
                             despawns_on_hit: entity.projectile_despawns_on_hit(),
+                            potion,
                         });
                     }
                     entity.projectile_tick(collided);
@@ -2808,6 +2980,7 @@ impl WorldState {
 
         // `Projectile::onHitEntity()`: the world resolves mob targets here
         // (the session manager resolves players, since it owns that map).
+        let mut potion_segments = Vec::new();
         for hit in &segments {
             let mut consumed = false;
             for entity in entities.values_mut() {
@@ -2823,6 +2996,17 @@ impl WorldState {
                     || hit.to.z > bb.max_z + 0.3
                 {
                     continue;
+                }
+                if let Some(potion) = hit.potion {
+                    // A splash potion bursts on the first living entity it
+                    // touches; `SessionManager` applies the area effects.
+                    self.pending_potion_splashes.lock().push(PotionSplash {
+                        position: hit.to,
+                        potion,
+                    });
+                    potion_segments.push(hit.unique_id);
+                    consumed = true;
+                    break;
                 }
                 // Queued, not applied: `EntityDamageByEntityEvent` is decided
                 // by the session manager before the next entity tick.
@@ -2843,6 +3027,9 @@ impl WorldState {
             if consumed {
                 entities.remove(&hit.unique_id);
             }
+        }
+        if !potion_segments.is_empty() {
+            segments.retain(|hit| !potion_segments.contains(&hit.unique_id));
         }
         self.pending_projectile_hits.lock().extend(segments);
 
@@ -4408,6 +4595,79 @@ mod tests {
         let hit = queued[0].clone();
         world.damage_entity(hit.runtime_id, hit.damage);
         assert!(world.entity_by_id(zombie).expect("zombie alive").health().unwrap() < 20.0);
+    }
+
+    #[test]
+    fn a_splash_potion_queues_a_block_impact() {
+        let world = WorldState::new("world", Arc::new(FlatGenerator::new()));
+        world
+            .spawn_potion_projectile(
+                Vector3f::new(4.5, 7.0, 4.5),
+                Vector3f::new(0.0, -0.5, 0.0),
+                "Steve",
+                7,
+                crate::entity::PotionProjectile {
+                    potion_meta: 14,
+                    linger: false,
+                },
+            )
+            .expect("potion spawned");
+        for _ in 0..30 {
+            world.tick_entities();
+        }
+        let splashes = world.take_potion_splashes();
+        assert_eq!(splashes.len(), 1, "one impact");
+        assert_eq!(splashes[0].potion.potion_meta, 14);
+    }
+
+    #[test]
+    fn a_splash_potion_bursts_on_a_mob() {
+        let world = WorldState::new("world", Arc::new(FlatGenerator::new()));
+        world
+            .spawn_mob_configured(
+                "minecraft:zombie",
+                Vector3f::new(4.5, 4.0, 4.5),
+                0.0,
+                0.0,
+                None,
+            )
+            .expect("zombie spawned");
+        world
+            .spawn_potion_projectile(
+                Vector3f::new(4.5, 5.0, 3.8),
+                Vector3f::new(0.0, 0.0, 0.5),
+                "Steve",
+                7,
+                crate::entity::PotionProjectile {
+                    potion_meta: 14,
+                    linger: false,
+                },
+            )
+            .expect("potion spawned");
+        for _ in 0..10 {
+            world.tick_entities();
+        }
+        let splashes = world.take_potion_splashes();
+        assert_eq!(splashes.len(), 1, "the potion burst on the zombie");
+        assert!(
+            world.take_projectile_damage().is_empty(),
+            "splash potions deal no direct damage"
+        );
+    }
+
+    #[test]
+    fn a_lingering_cloud_pulses_every_ten_ticks() {
+        let world = WorldState::new("world", Arc::new(FlatGenerator::new()));
+        world.spawn_lingering_cloud(Vector3f::new(4.5, 4.5, 4.5), 14);
+        for _ in 0..9 {
+            world.tick_entities();
+            assert!(world.take_cloud_pulses().is_empty());
+        }
+        world.tick_entities();
+        let pulses = world.take_cloud_pulses();
+        assert_eq!(pulses.len(), 1);
+        assert_eq!(pulses[0].potion_meta, 14);
+        assert!(pulses[0].radius > 2.9);
     }
 
     #[test]

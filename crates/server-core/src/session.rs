@@ -3490,6 +3490,7 @@ impl PlayerSession {
             data.item_in_hand.clone()
         };
         let network_id = active_item.network_id;
+        let mut potion = None;
         let (kind, damage, speed) = if Some(network_id) == crate::inventory::item_network_id("minecraft:bow")
         {
             (ProjectileKind::Arrow, 2.0, 3.0)
@@ -3502,6 +3503,16 @@ impl PlayerSession {
         } else if Some(network_id) == crate::inventory::item_network_id("minecraft:experience_bottle") {
             (ProjectileKind::ExperienceBottle, 0.0, 1.5)
         } else if Some(network_id) == crate::inventory::item_network_id("minecraft:splash_potion") {
+            potion = Some(crate::entity::PotionProjectile {
+                potion_meta: active_item.meta as i32,
+                linger: false,
+            });
+            (ProjectileKind::SplashPotion, 0.0, 1.5)
+        } else if Some(network_id) == crate::inventory::item_network_id("minecraft:lingering_potion") {
+            potion = Some(crate::entity::PotionProjectile {
+                potion_meta: active_item.meta as i32,
+                linger: true,
+            });
             (ProjectileKind::SplashPotion, 0.0, 1.5)
         } else if Some(network_id) == crate::inventory::item_network_id("minecraft:trident") {
             (ProjectileKind::Trident, 8.0, 2.5)
@@ -3555,15 +3566,25 @@ impl PlayerSession {
             direction.y * speed,
             direction.z * speed,
         );
-        self.world.spawn_projectile(
-            kind,
-            origin,
-            motion,
-            &self.username,
-            self.entity_runtime_id,
-            damage,
-            kind == ProjectileKind::Arrow,
-        );
+        if let Some(potion) = potion {
+            self.world.spawn_potion_projectile(
+                origin,
+                motion,
+                &self.username,
+                self.entity_runtime_id,
+                potion,
+            );
+        } else {
+            self.world.spawn_projectile(
+                kind,
+                origin,
+                motion,
+                &self.username,
+                self.entity_runtime_id,
+                damage,
+                kind == ProjectileKind::Arrow,
+            );
+        }
     }
 
     /// Authoritative Bedrock block placement from a `UseItem` transaction.
@@ -5371,11 +5392,17 @@ fn block_state_for_item(name: &str) -> Option<u32> {
     /// Añade un efecto no instantáneo. Si ya existe, la amplitud mayor gana y
     /// la duración se queda con la más larga, como el merge de vanilla.
     pub fn add_potion_effect(&mut self, effect: PotionEffect) {
+        self.add_potion_effect_with_potency(effect, 1.0);
+    }
+
+    /// Igual que [`Self::add_potion_effect`], pero los efectos instantáneos usan
+    /// la potencia de la fuente (poción arrojadiza o nube persistente).
+    pub fn add_potion_effect_with_potency(&mut self, effect: PotionEffect, potency: f32) {
         if self.is_dead {
             return;
         }
         if effect.is_instant() {
-            self.apply_instant_effect(effect);
+            self.apply_instant_effect(effect, potency);
             return;
         }
         use bedrock_protocol::packets::MobEffectPacket;
@@ -5404,22 +5431,30 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         self.sync_effect_attributes();
     }
 
+    /// PM `SplashPotion::onHit()`: efectos escalados por la distancia al
+    /// impacto (1.0 para el objetivo directo).
+    pub fn apply_splash_effects(&mut self, potion_meta: i32, distance_multiplier: f32) {
+        for applied in effects::splash_effects(potion_meta, distance_multiplier) {
+            self.add_potion_effect_with_potency(applied.effect, applied.potency);
+        }
+    }
+
     /// Aplica una sola vez un efecto instantáneo (curación o daño).
-    fn apply_instant_effect(&mut self, effect: PotionEffect) {
+    fn apply_instant_effect(&mut self, effect: PotionEffect, potency: f32) {
         let level = effect.amplifier.min(30) as u32;
         match effect.id {
             effects::INSTANT_HEALTH => {
                 if self.health >= self.max_health {
                     return;
                 }
-                let amount = (4u64 << level) as f32;
+                let amount = (4u64 << level) as f32 * potency;
                 self.health = (self.health + amount).min(self.max_health);
                 self.pending_outgoing
                     .push(OutgoingPacket::RawWire(set_health_wire(self.health)));
                 self.sync_effect_attributes();
             }
             effects::INSTANT_DAMAGE => {
-                let amount = (6u64 << level) as f32;
+                let amount = (6u64 << level) as f32 * potency;
                 self.damage_player_caused(amount, php_plugin_bridge::events::CAUSE_MAGIC, None);
             }
             _ => {}
@@ -6180,6 +6215,9 @@ pub struct SessionManager {
     permissions: Arc<crate::permission::PermissionManager>,
     virtuals: RwLock<HashMap<String, VirtualEntity>>,
     virtual_states: RwLock<HashMap<String, crate::virtual_player::VirtualPlayerState>>,
+    /// `AreaEffectCloud::$victims`: (cloud id, runtime id) -> tick at which
+    /// the victim may be affected again (40-tick reapplication delay).
+    cloud_immunity: Mutex<HashMap<(u64, u64), u64>>,
     next_virtual_runtime: AtomicU64,
     /// Central tick number (see [`TickReport`]); incremented once per
     /// [`SessionManager::tick`]. This is the single Bedrock-side clock
@@ -6328,6 +6366,7 @@ impl SessionManager {
             permissions: Arc::new(crate::permission::PermissionManager::new()),
             virtuals: RwLock::new(HashMap::new()),
             virtual_states: RwLock::new(HashMap::new()),
+            cloud_immunity: Mutex::new(HashMap::new()),
             // Bedrock runtime ids are session ids (small ints); keep virtual
             // runtime ids in a disjoint range so packets never confuse them.
             next_virtual_runtime: AtomicU64::new(10_000_000),
@@ -8968,6 +9007,13 @@ impl SessionManager {
                 -p_rad.sin(),
                 y_rad.cos() * p_rad.cos(),
             );
+            let potion = (kind == crate::entity::ProjectileKind::SplashPotion).then(|| {
+                crate::entity::PotionProjectile {
+                    potion_meta: held.meta as i32,
+                    linger: Some(held.network_id)
+                        == crate::inventory::item_network_id("minecraft:lingering_potion"),
+                }
+            });
             Some((
                 kind,
                 Vector3f::new(vp.x as f32, vp.y as f32 + 1.62, vp.z as f32),
@@ -8976,21 +9022,28 @@ impl SessionManager {
                 vp.runtime_id,
                 damage,
                 Self::inventory_snapshot(&vp.inventory),
+                potion,
             ))
         };
 
-        let Some((kind, origin, motion, pname, runtime_id, damage, snap)) = projectile_launch else {
+        let Some((kind, origin, motion, pname, runtime_id, damage, snap, potion)) = projectile_launch
+        else {
             return false;
         };
-        self.world.spawn_projectile(
-            kind,
-            origin,
-            motion,
-            &pname,
-            runtime_id,
-            damage,
-            kind == crate::entity::ProjectileKind::Arrow,
-        );
+        if let Some(potion) = potion {
+            self.world
+                .spawn_potion_projectile(origin, motion, &pname, runtime_id, potion);
+        } else {
+            self.world.spawn_projectile(
+                kind,
+                origin,
+                motion,
+                &pname,
+                runtime_id,
+                damage,
+                kind == crate::entity::ProjectileKind::Arrow,
+            );
+        }
         self.registry.publish_inventory(&pname, snap);
         true
     }
@@ -12269,6 +12322,14 @@ impl SessionManager {
             let _scope = crate::profiler::scope("tick.survival");
             self.tick_players_survival();
         }
+        // Pociones arrojadizas que impactaron en un bloque y pulsos de las
+        // nubes de pociones persistentes. Se aplican después del tick de
+        // supervivencia para que el efecto recién añadido no pierda un tick.
+        {
+            let _scope = crate::profiler::scope("tick.potions");
+            self.apply_pending_potion_splashes();
+            self.apply_cloud_pulses();
+        }
         // `WorldSaveEvent`/`SpawnChangeEvent`/`WorldDifficultyChangeEvent`
         // queued by host calls and commands (see `dispatch_world_events`).
         {
@@ -13232,6 +13293,16 @@ impl SessionManager {
         }
     }
 
+    /// Splash potions that hit a block during the world tick.
+    fn apply_pending_potion_splashes(&self) -> usize {
+        let splashes = self.world.take_potion_splashes();
+        let count = splashes.len();
+        for splash in splashes {
+            self.resolve_potion_splash(splash.position, splash.potion, None);
+        }
+        count
+    }
+
     /// `Projectile::onHitEntity()` for players: every projectile segment traced
     /// this tick is checked against the players' bounding boxes. The first hit
     /// takes `Projectile::getResultDamage()` and the projectile is removed.
@@ -13243,6 +13314,10 @@ impl SessionManager {
         let mut map = self.sessions.write();
         let mut vstates = self.virtual_states.write();
         let mut queued = 0usize;
+        // Las pociones se resuelven después de soltar los locks: aplicar
+        // efectos vuelve a recorrer sesiones y jugadores virtuales.
+        let mut potion_hits: Vec<(Vector3f, crate::entity::PotionProjectile, Option<u64>)> =
+            Vec::new();
         for hit in hits {
             let mut struck = false;
             for session in map.values_mut() {
@@ -13259,7 +13334,11 @@ impl SessionManager {
                 {
                     continue;
                 }
-                session.damage_player_caused(hit.damage, CAUSE_PROJECTILE, None);
+                if let Some(potion) = hit.potion {
+                    potion_hits.push((hit.to, potion, Some(session.entity_runtime_id)));
+                } else {
+                    session.damage_player_caused(hit.damage, CAUSE_PROJECTILE, None);
+                }
                 struck = true;
                 break;
             }
@@ -13278,7 +13357,11 @@ impl SessionManager {
                     {
                         continue;
                     }
-                    self.apply_virtual_damage(vp, hit.damage, CAUSE_PROJECTILE, None);
+                    if let Some(potion) = hit.potion {
+                        potion_hits.push((hit.to, potion, Some(vp.runtime_id)));
+                    } else {
+                        self.apply_virtual_damage(vp, hit.damage, CAUSE_PROJECTILE, None);
+                    }
                     struck = true;
                     break;
                 }
@@ -13287,7 +13370,231 @@ impl SessionManager {
                 queued += 1;
             }
         }
+        drop(vstates);
+        drop(map);
+        for (position, potion, direct) in potion_hits {
+            self.resolve_potion_splash(position, potion, direct);
+        }
         queued
+    }
+
+    /// Applies a splash potion that hit a block or an entity: PM
+    /// `SplashPotion::onHit()` for immediate potions and the
+    /// `AreaEffectCloud` creation for lingering ones.
+    fn resolve_potion_splash(
+        &self,
+        position: Vector3f,
+        potion: crate::entity::PotionProjectile,
+        direct_target: Option<u64>,
+    ) {
+        // PM `onHit()`: `PotionSplashSound` is broadcast before either the
+        // splash or the lingering-cloud branch.
+        self.broadcast_sound_at(
+            bedrock_protocol::packets::level_sound_event::LEVEL_SOUND_GLASS,
+            0,
+            position.x,
+            position.y,
+            position.z,
+        );
+        if potion.linger {
+            // PM `onHit()` spawns the cloud (and its splash particle) instead
+            // of applying the potion effects to the hit entity.
+            self.world
+                .spawn_lingering_cloud(position, potion.potion_meta);
+            return;
+        }
+        self.world.add_level_event_at(
+            bedrock_protocol::packets::level_event::LEVEL_EVENT_PARTICLE_POTION_SPLASH,
+            effects::potion_color(potion.potion_meta),
+            position.x,
+            position.y,
+            position.z,
+        );
+        let mut map = self.sessions.write();
+        for session in map.values_mut() {
+            if !session.joined || session.is_dead {
+                continue;
+            }
+            let eye = Vector3f::new(
+                session.position.x,
+                session.position.y + 1.62,
+                session.position.z,
+            );
+            let dx = eye.x - position.x;
+            let dy = eye.y - position.y;
+            let dz = eye.z - position.z;
+            // PM's expanded box: add(4.125, 2.125, 4.125) and an additional
+            // 4-block eye-distance test.
+            if dx.abs() > 4.125 || dy.abs() > 2.125 || dz.abs() > 4.125 {
+                continue;
+            }
+            let distance_sq = dx.powi(2) + dy.powi(2) + dz.powi(2);
+            if distance_sq > 16.0 {
+                continue;
+            }
+            let multiplier = if direct_target == Some(session.entity_runtime_id) {
+                1.0
+            } else {
+                1.0 - distance_sq.sqrt() / 4.0
+            };
+            session.apply_splash_effects(potion.potion_meta, multiplier);
+        }
+        drop(map);
+        let mut vstates = self.virtual_states.write();
+        for vp in vstates.values_mut() {
+            if vp.is_dead {
+                continue;
+            }
+            let eye_y = vp.y as f32 + 1.62;
+            let dx = vp.x as f32 - position.x;
+            let dy = eye_y - position.y;
+            let dz = vp.z as f32 - position.z;
+            if dx.abs() > 4.125 || dy.abs() > 2.125 || dz.abs() > 4.125 {
+                continue;
+            }
+            let distance_sq = dx.powi(2) + dy.powi(2) + dz.powi(2);
+            if distance_sq > 16.0 {
+                continue;
+            }
+            let multiplier = if direct_target == Some(vp.runtime_id) {
+                1.0
+            } else {
+                1.0 - distance_sq.sqrt() / 4.0
+            };
+            self.apply_splash_to_virtual(vp, potion.potion_meta, multiplier);
+        }
+    }
+
+    /// Applies a splash potion or cloud effect to a Java (virtual) player.
+    fn apply_splash_to_virtual(
+        &self,
+        vp: &mut crate::virtual_player::VirtualPlayerState,
+        potion_meta: i32,
+        distance_multiplier: f32,
+    ) {
+        for applied in effects::splash_effects(potion_meta, distance_multiplier) {
+            self.add_virtual_effect(vp, applied.effect, applied.potency);
+        }
+    }
+
+    /// Effect merge for virtual players. Instant damage is routed through
+    /// `apply_virtual_damage` so a killing splash still drops inventory and XP.
+    fn add_virtual_effect(
+        &self,
+        vp: &mut crate::virtual_player::VirtualPlayerState,
+        effect: PotionEffect,
+        potency: f32,
+    ) {
+        if effect.is_instant() {
+            let level = effect.amplifier.min(30) as u32;
+            match effect.id {
+                effects::INSTANT_HEALTH => {
+                    if vp.health < vp.max_health {
+                        let amount = (4u64 << level) as f32 * potency;
+                        vp.health = (vp.health + amount).min(vp.max_health);
+                    }
+                }
+                effects::INSTANT_DAMAGE => {
+                    let amount = (6u64 << level) as f32 * potency;
+                    self.apply_virtual_damage(
+                        vp,
+                        amount,
+                        php_plugin_bridge::events::CAUSE_MAGIC,
+                        None,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(active) = vp
+            .survival
+            .effects
+            .iter_mut()
+            .find(|active| active.id == effect.id)
+        {
+            if effect.amplifier > active.amplifier {
+                *active = effect;
+            } else {
+                active.duration = active.duration.max(effect.duration);
+                active.visible = active.visible || effect.visible;
+            }
+        } else {
+            vp.survival.effects.push(effect);
+        }
+    }
+
+    /// Applies the lingering clouds' queued pulses to every player inside
+    /// their current radius.
+    fn apply_cloud_pulses(&self) -> usize {
+        let pulses = self.world.take_cloud_pulses();
+        if pulses.is_empty() {
+            return 0;
+        }
+        let now = self
+            .tick_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut immunity = self.cloud_immunity.lock();
+        immunity.retain(|_, expiry| *expiry > now);
+        let mut touched = 0usize;
+        let mut map = self.sessions.write();
+        for pulse in &pulses {
+            for session in map.values_mut() {
+                if !session.joined || session.is_dead {
+                    continue;
+                }
+                let key = (pulse.cloud_id, session.entity_runtime_id);
+                if immunity.get(&key).is_some_and(|expiry| *expiry > now) {
+                    continue;
+                }
+                let dx = session.position.x - pulse.position.x;
+                let dz = session.position.z - pulse.position.z;
+                if dx * dx + dz * dz > pulse.radius * pulse.radius {
+                    continue;
+                }
+                // Cloud bbox is 0.5 high (PM `getInitialSizeInfo`): the
+                // player's box must overlap it vertically.
+                if session.position.y > pulse.position.y + 0.25
+                    || session.position.y + 1.8 < pulse.position.y - 0.25
+                {
+                    continue;
+                }
+                for applied in effects::cloud_effects(pulse.potion_meta) {
+                    session.add_potion_effect_with_potency(applied.effect, applied.potency);
+                }
+                immunity.insert(key, now + 40);
+                touched += 1;
+            }
+        }
+        drop(map);
+        let mut vstates = self.virtual_states.write();
+        for pulse in &pulses {
+            for vp in vstates.values_mut() {
+                if vp.is_dead {
+                    continue;
+                }
+                let key = (pulse.cloud_id, vp.runtime_id);
+                if immunity.get(&key).is_some_and(|expiry| *expiry > now) {
+                    continue;
+                }
+                let dx = vp.x as f32 - pulse.position.x;
+                let dz = vp.z as f32 - pulse.position.z;
+                if dx * dx + dz * dz > pulse.radius * pulse.radius {
+                    continue;
+                }
+                if vp.y as f32 > pulse.position.y + 0.25
+                    || vp.y as f32 + 1.8 < pulse.position.y - 0.25
+                {
+                    continue;
+                }
+                for applied in effects::cloud_effects(pulse.potion_meta) {
+                    self.add_virtual_effect(vp, applied.effect, applied.potency);
+                }
+                immunity.insert(key, now + 40);
+                touched += 1;
+            }
+        }
+        touched
     }
 
     /// `Explosion::explodeB()`: falloff damage to every player inside the TNT
@@ -18105,6 +18412,141 @@ mod placement_item_tests {
             assert_eq!(session.inventory.count_item(bottle, None), 1);
             assert_eq!(session.inventory.held_item().network_id, bottle);
         }
+    }
+
+    #[test]
+    fn splash_potion_scales_timed_effects_and_instant_damage() {
+        let manager = SessionManager::new();
+        spawn_survival_test_player(&manager, 1, "Splashed");
+        {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            session.apply_splash_effects(14, 0.5);
+            let speed = session
+                .survival
+                .effects
+                .iter()
+                .find(|effect| effect.id == crate::effects::SPEED)
+                .expect("speed active");
+            assert_eq!(speed.duration, 1350, "3600 * 0.75 * 0.5");
+
+            session.health = 20.0;
+            session.apply_splash_effects(23, 0.5);
+            assert_eq!(session.health, 17.0, "instant damage 6 * 0.5");
+        }
+    }
+
+    #[test]
+    fn a_thrown_splash_potion_applies_distance_scaled_effects() {
+        let manager = SessionManager::new();
+        spawn_survival_test_player(&manager, 1, "Splashed");
+        let stone = bedrock_world::block_states::network_id("stone").unwrap();
+        manager.world().set_block(2, 79, 3, stone);
+        manager.world().set_block(4, 79, 3, stone);
+        manager
+            .world()
+            .spawn_potion_projectile(
+                Vector3f::new(4.5, 81.0, 3.5),
+                Vector3f::new(0.0, -0.2, 0.0),
+                "Thrower",
+                99,
+                crate::entity::PotionProjectile {
+                    potion_meta: 14,
+                    linger: false,
+                },
+            )
+            .expect("potion spawned");
+        for _ in 0..40 {
+            manager.tick();
+        }
+        let sessions = manager.sessions.read();
+        let session = sessions.get(&1).unwrap();
+        let speed = session
+            .survival
+            .effects
+            .iter()
+            .find(|effect| effect.id == crate::effects::SPEED)
+            .expect("the splash reached the player");
+        assert!(
+            speed.duration > 20 && speed.duration < 3600,
+            "distance reduces the duration, got {}",
+            speed.duration
+        );
+    }
+
+    #[test]
+    fn a_splash_potion_uses_full_potency_for_the_direct_target() {
+        let manager = SessionManager::new();
+        let direct = spawn_survival_test_player(&manager, 1, "Direct");
+        let nearby = spawn_survival_test_player(&manager, 2, "Nearby");
+        {
+            let mut sessions = manager.sessions.write();
+            sessions.get_mut(&2).unwrap().position = Vector3f::new(4.5, 80.0, 3.5);
+        }
+        manager.resolve_potion_splash(
+            Vector3f::new(2.5, 80.0, 3.5),
+            crate::entity::PotionProjectile {
+                potion_meta: 14,
+                linger: false,
+            },
+            Some(direct),
+        );
+        let sessions = manager.sessions.read();
+        let direct_speed = sessions
+            .get(&1)
+            .unwrap()
+            .survival
+            .effects
+            .iter()
+            .find(|effect| effect.id == crate::effects::SPEED)
+            .unwrap()
+            .duration;
+        let nearby_speed = sessions
+            .get(&2)
+            .unwrap()
+            .survival
+            .effects
+            .iter()
+            .find(|effect| effect.id == crate::effects::SPEED)
+            .unwrap()
+            .duration;
+        assert_eq!(direct_speed, 2700, "3600 * 0.75 * 1.0");
+        assert!(nearby_speed > 20 && nearby_speed < direct_speed);
+        assert_ne!(nearby, direct);
+    }
+
+    #[test]
+    fn a_lingering_potion_creates_a_cloud_that_reapplies_quarter_duration() {
+        let manager = SessionManager::new();
+        spawn_survival_test_player(&manager, 1, "Lingered");
+        let stone = bedrock_world::block_states::network_id("stone").unwrap();
+        manager.world().set_block(2, 79, 3, stone);
+        manager.world().set_block(4, 79, 3, stone);
+        manager
+            .world()
+            .spawn_potion_projectile(
+                Vector3f::new(4.5, 81.0, 3.5),
+                Vector3f::new(0.0, -0.2, 0.0),
+                "Thrower",
+                99,
+                crate::entity::PotionProjectile {
+                    potion_meta: 14,
+                    linger: true,
+                },
+            )
+            .expect("potion spawned");
+        for _ in 0..60 {
+            manager.tick();
+        }
+        let sessions = manager.sessions.read();
+        let session = sessions.get(&1).unwrap();
+        let speed = session
+            .survival
+            .effects
+            .iter()
+            .find(|effect| effect.id == crate::effects::SPEED)
+            .expect("the cloud applied the effect");
+        assert!(speed.duration > 0 && speed.duration <= 900);
     }
 
     #[test]
