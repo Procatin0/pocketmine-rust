@@ -1108,6 +1108,10 @@ mod tests {
 
     #[test]
     fn tag_members_vectors() {
+        if resource_json("registry", 769).is_none() {
+            eprintln!("omitiendo tag_members_vectors: faltan los recursos Java locales");
+            return;
+        }
         let profile = ModernProfile::for_protocol(769).unwrap();
         assert_eq!(profile.tag_members("fluid", "water"), vec![1, 2]);
         assert_eq!(profile.tag_members("fluid", "lava"), vec![3, 4]);
@@ -1125,6 +1129,10 @@ mod tests {
 
     #[test]
     fn registry_and_tags_lengths() {
+        if resource_json("registry", 769).is_none() {
+            eprintln!("omitiendo registry_and_tags_lengths: faltan los recursos Java locales");
+            return;
+        }
         // Lengths from the PHP implementation (genvec2).
         // (protocol, registry count, first registry len, tags len)
         let expected: &[(i32, usize, usize, usize)] = &[

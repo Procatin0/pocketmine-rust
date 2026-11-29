@@ -407,6 +407,11 @@ fn data_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data"))
 }
 
+/// Whether the local, non-committed worldgen data is installed.
+pub fn data_available() -> bool {
+    data_dir().join("noise_settings_overworld.json").is_file()
+}
+
 fn data(name: &str) -> String {
     static CACHE: OnceLock<std::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));

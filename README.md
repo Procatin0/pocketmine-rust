@@ -99,19 +99,23 @@ git clone https://github.com/Procatin0/pocketmine-rust.git
 cd pocketmine-rust
 ```
 
-### 2. Build the optimized release binary
+### 2. (Optional) Prepare local Java data
+
+The Java worldgen and JavaBridge registry tables come from Mojang's `server.jar` and are **not** distributed here. See [LEGAL.md](LEGAL.md) for the exact commands. Bedrock-only builds work without them.
+
+### 3. Build the optimized release binary
 ```bash
 cargo build --release -p server-core
 ```
 The compiled binary will be placed at `target/release/server-core.exe` (or `target/release/server-core` on Linux/macOS).
 
-### 3. Run the server
+### 4. Run the server
 ```bash
 cargo run --release -p server-core
 ```
 On first launch, default configuration files (`server.properties` and `pocketmine.yml`) are generated automatically.
 
-### 4. Connect to the server
+### 5. Connect to the server
 - **Minecraft Bedrock Edition**: Connect to `127.0.0.1:19132` (UDP)
 - **Minecraft Java Edition**: Connect to `127.0.0.1:25565` (TCP)
 

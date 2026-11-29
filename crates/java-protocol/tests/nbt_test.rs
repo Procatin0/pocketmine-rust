@@ -78,15 +78,19 @@ fn mixed_case() {
 }
 
 #[test]
-fn first_registry_entry_case() {
-    // 769.json:minecraft:badlands (the first case in expected.json).
-    let raw = include_str!("../resources/registry/769.json");
-    let decoded: serde_json::Value = serde_json::from_str(raw).unwrap();
-    let first = &decoded["registries"][0]["entries"][0];
-    assert_eq!(first["key"], json!("minecraft:badlands"));
+fn anonymous_compound_with_nested_types() {
+    // Synthetic fixture: no Mojang registry data is embedded in the repo.
+    let value = json!({
+        "type": "compound",
+        "value": {
+            "name": {"type": "string", "value": "test"},
+            "count": {"type": "int", "value": 42},
+            "flags": {"type": "byteArray", "value": [1, 2, 3]}
+        }
+    });
     assert_eq!(
-        hex(&nbt::anonymous(&first["value"]).unwrap()),
-        "0a0a0007656666656374730a00056d757369630100157265706c6163655f63757272656e745f6d75736963000300096d61785f64656c617900005dc0080005736f756e6400226d696e6563726166743a6d757369632e6f766572776f726c642e6261646c616e64730300096d696e5f64656c617900002ee000030009736b795f636f6c6f72006eb1ff03000b67726173735f636f6c6f720090814d03000d666f6c696167655f636f6c6f72009e814d03000f77617465725f666f675f636f6c6f7200050533030009666f675f636f6c6f7200c0d8ff03000b77617465725f636f6c6f72003f76e40a000a6d6f6f645f736f756e6403000a7469636b5f64656c6179000017700600066f66667365744000000000000000080005736f756e6400166d696e6563726166743a616d6269656e742e63617665030013626c6f636b5f7365617263685f657874656e740000000800000100116861735f70726563697069746174696f6e0005000b74656d706572617475726540000000050008646f776e66616c6c0000000000"
+        hex(&nbt::anonymous(&value).unwrap()),
+        "0a0800046e616d65000474657374030005636f756e740000002a070005666c6167730000000301020300"
     );
 }
 
