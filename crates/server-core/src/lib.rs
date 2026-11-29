@@ -11,6 +11,7 @@ pub mod chat;
 pub mod chunk_pipeline;
 pub mod crafting;
 pub mod command;
+pub mod effects;
 pub mod entity;
 pub mod entity_types;
 pub mod fluid;
