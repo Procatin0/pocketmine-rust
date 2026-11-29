@@ -48,6 +48,9 @@ pub struct PlayerSurvivalState {
     pub last_furnace_sync: Option<(i32, i32, i32)>,
     /// Queued PvP attacks `(target_runtime_id, damage)` flushed by `SessionManager::tick`.
     pub pending_player_attacks: Vec<(u64, f32)>,
+    /// Efectos de estado activos del jugador (pociones, `/effect`, etc.).
+    /// Se tickean en `SessionManager::tick_players_survival`.
+    pub effects: Vec<crate::effects::PotionEffect>,
 }
 
 impl PlayerSurvivalState {

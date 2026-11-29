@@ -371,8 +371,8 @@ pub enum CommandAction {
         notify: String,
     },
     /// `/effect`: apply or remove a mob effect. `duration_secs: None` with
-    /// `remove=false` means infinite. Session applies the MobEffect packet
-    /// (currently a logged no-op until the protocol grows it).
+    /// `remove=false` means infinite. The session applies it to its
+    /// `survival.effects` and answers with `MobEffectPacket`.
     ApplyEffect {
         target: String,
         effect: String,

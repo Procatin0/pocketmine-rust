@@ -78,6 +78,14 @@ pub fn set_actor_motion_wire(actor_runtime_id: u64, velocity: bedrock_protocol::
     writer.into_bytes().to_vec()
 }
 
+/// `MobEffectPacket` (0x1C): add/update/remove one status effect.
+pub fn mob_effect_wire(packet: &bedrock_protocol::packets::mob_effect::MobEffectPacket) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_var_u32(bedrock_protocol::packets::mob_effect::MobEffectPacket::PACKET_ID);
+    packet.encode_payload(&mut writer);
+    writer.into_bytes().to_vec()
+}
+
 /// `ContainerSetDataPacket` (0x33): integer property update for open furnace
 /// or brewing-stand screens.
 pub fn container_set_data_wire(window_id: u8, property: i32, value: i32) -> Vec<u8> {

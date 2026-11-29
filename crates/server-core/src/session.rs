@@ -66,6 +66,7 @@ use crate::bossbar::{BossBar, BossBarManager, DiverseBossBar};
 use crate::command::{
     CommandAction, CommandSource, OnlinePlayer, TitleAction, WeatherState, DEFAULT_WEATHER_TICKS,
 };
+use crate::effects::{self, PotionEffect};
 use crate::identity::parse_login_identity;
 use crate::inventory::{
     PlayerInventory, WINDOW_ID_ARMOR, WINDOW_ID_CURSOR, WINDOW_ID_INVENTORY, WINDOW_ID_OFFHAND,
@@ -3307,7 +3308,10 @@ impl PlayerSession {
             return;
         }
         let held = self.inventory.held_item();
-        let base_damage = crate::survival::weapon_attack_damage(&held);
+        // Fuerza/Debilidad modifican el ataque cuerpo a cuerpo antes del evento.
+        let base_damage = (crate::survival::weapon_attack_damage(&held)
+            + effects::attack_damage_bonus(&self.survival.effects))
+        .max(0.0);
         // `Player::isCriticalHit()` is evaluated before the hit: +50% final
         // damage (`EntityDamageByEntityEvent::MODIFIER_CRITICAL`).
         let critical = self.is_critical_hit();
@@ -3427,6 +3431,40 @@ impl PlayerSession {
         self.saturation = (self.saturation + stats.saturation).min(self.food).max(0.0);
         self.pending_outgoing
             .push(OutgoingPacket::RawWire(self.create_update_attributes_packet()));
+    }
+
+    /// Bebe una poción del slot activo: aplica sus efectos y devuelve una
+    /// botella vacía, como `Potion::getResidue()` + `Player::consumeHeldItem()`.
+    fn handle_potion_use(&mut self) -> bool {
+        if self.is_dead || self.gamemode == 3 {
+            return false;
+        }
+        let held = self.inventory.held_item();
+        let Some(raw_name) = crate::inventory::item_canonical_name(held.network_id) else {
+            return false;
+        };
+        if raw_name != "minecraft:potion" {
+            return false;
+        }
+        for effect in effects::potion_effects(held.meta as i32) {
+            self.add_potion_effect(effect);
+        }
+        if self.gamemode == 0 {
+            let slot = self.inventory.selected_hotbar_slot();
+            let mut remaining = held;
+            if remaining.count > 1 {
+                remaining.count -= 1;
+            } else {
+                remaining = ItemStack::empty();
+            }
+            self.inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, u32::from(slot), remaining);
+            if let Some(bottle_id) = crate::inventory::item_network_id("minecraft:glass_bottle") {
+                self.inventory.add_item(&ItemStack::new(bottle_id, 1));
+            }
+            self.sync_inventory();
+        }
+        true
     }
 
     /// `ReleaseItemTransactionData`: eating food (`ACTION_CONSUME`), throwing a
@@ -3780,6 +3818,9 @@ impl PlayerSession {
     }
 
     fn handle_use_item_air(&mut self, use_item: &UseItemData) {
+        if self.handle_potion_use() {
+            return;
+        }
         self.handle_firework_use(use_item);
     }
 
@@ -5022,6 +5063,18 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         if damage <= 0.0 || self.is_dead || self.gamemode == 1 || self.gamemode == 3 {
             return false;
         }
+        // `FireProtectionEffect`: el jugador es inmune al fuego, la lava y el
+        // daño periódico de quemadura (PM `EntityDamageEvent` cause filter).
+        if effects::has(&self.survival.effects, effects::FIRE_RESISTANCE)
+            && matches!(
+                cause,
+                php_plugin_bridge::events::CAUSE_FIRE
+                    | php_plugin_bridge::events::CAUSE_FIRE_TICK
+                    | php_plugin_bridge::events::CAUSE_LAVA
+            )
+        {
+            return false;
+        }
         // El vacío y el suicidio ignoran la ventana de invulnerabilidad, como
         // la exclusión de CAUSE_SUICIDE en `Living::attack()`.
         let ignores_invulnerability = matches!(
@@ -5036,12 +5089,13 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         // Igual que PM, un golpe que no supera el daño recordado se descarta
         // antes de disparar el evento: los plugins no deben ver golpes que la
         // inmunidad absorbe. Se compara ya con la armadura aplicada.
+        let resistance_scale = 1.0 - effects::resistance_reduction(&self.survival.effects);
         if !ignores_invulnerability && self.survival.hurt_ticks > 0 {
             let pre_event_final = crate::survival::apply_armor_damage_reduction(
                 damage,
                 self.inventory.armor_slots(),
                 cause,
-            );
+            ) * resistance_scale;
             if pre_event_final <= self.survival.last_hurt_damage {
                 return false;
             }
@@ -5061,7 +5115,7 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             base_damage,
             self.inventory.armor_slots(),
             cause,
-        );
+        ) * resistance_scale;
         if reduced <= 0.0 {
             return false;
         }
@@ -5164,6 +5218,9 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         if !message.is_empty() {
             self.pending_broadcasts.push(message);
         }
+        // PM `Player::onDeath()` limpia los efectos; el cliente debe recibir
+        // los `MobEffectPacket` REMOVE antes de la pantalla de muerte.
+        self.clear_potion_effects();
         self.health = 0.0;
         self.is_dead = true;
 
@@ -5274,6 +5331,179 @@ fn block_state_for_item(name: &str) -> Option<u32> {
                 self.entity_runtime_id,
                 velocity,
             )));
+    }
+
+    /// Encola un `MobEffectPacket` para el runtime id del propio jugador.
+    fn queue_effect_packet(&mut self, event_id: u8, effect: &PotionEffect) {
+        use bedrock_protocol::packets::MobEffectPacket;
+
+        let packet = MobEffectPacket {
+            target_runtime_id: self.entity_runtime_id,
+            event_id,
+            effect_id: effect.id as i32,
+            amplifier: i32::from(effect.amplifier),
+            particles: effect.visible,
+            duration: effect.duration.max(0),
+            tick: 0,
+            ambient: false,
+        };
+        self.pending_outgoing.push(OutgoingPacket::RawWire(
+            crate::packets_wire::mob_effect_wire(&packet),
+        ));
+    }
+
+    fn queue_effect_remove(&mut self, effect_id: u32) {
+        use bedrock_protocol::packets::MobEffectPacket;
+
+        let packet = MobEffectPacket::remove(self.entity_runtime_id, effect_id as i32);
+        self.pending_outgoing.push(OutgoingPacket::RawWire(
+            crate::packets_wire::mob_effect_wire(&packet),
+        ));
+    }
+
+    /// Empuja los atributos que dependen de efectos (movimiento) al cliente.
+    fn sync_effect_attributes(&mut self) {
+        self.pending_outgoing.push(OutgoingPacket::RawWire(
+            self.create_update_attributes_packet(),
+        ));
+    }
+
+    /// Añade un efecto no instantáneo. Si ya existe, la amplitud mayor gana y
+    /// la duración se queda con la más larga, como el merge de vanilla.
+    pub fn add_potion_effect(&mut self, effect: PotionEffect) {
+        if self.is_dead {
+            return;
+        }
+        if effect.is_instant() {
+            self.apply_instant_effect(effect);
+            return;
+        }
+        use bedrock_protocol::packets::MobEffectPacket;
+
+        if let Some(index) = self
+            .survival
+            .effects
+            .iter()
+            .position(|active| active.id == effect.id)
+        {
+            let old = self.survival.effects[index];
+            let (merged, event_id) = if effect.amplifier > old.amplifier {
+                (effect, MobEffectPacket::EVENT_ADD)
+            } else {
+                let mut merged = old;
+                merged.duration = old.duration.max(effect.duration);
+                merged.visible = old.visible || effect.visible;
+                (merged, MobEffectPacket::EVENT_UPDATE)
+            };
+            self.survival.effects[index] = merged;
+            self.queue_effect_packet(event_id, &merged);
+        } else {
+            self.survival.effects.push(effect);
+            self.queue_effect_packet(MobEffectPacket::EVENT_ADD, &effect);
+        }
+        self.sync_effect_attributes();
+    }
+
+    /// Aplica una sola vez un efecto instantáneo (curación o daño).
+    fn apply_instant_effect(&mut self, effect: PotionEffect) {
+        let level = effect.amplifier.min(30) as u32;
+        match effect.id {
+            effects::INSTANT_HEALTH => {
+                if self.health >= self.max_health {
+                    return;
+                }
+                let amount = (4u64 << level) as f32;
+                self.health = (self.health + amount).min(self.max_health);
+                self.pending_outgoing
+                    .push(OutgoingPacket::RawWire(set_health_wire(self.health)));
+                self.sync_effect_attributes();
+            }
+            effects::INSTANT_DAMAGE => {
+                let amount = (6u64 << level) as f32;
+                self.damage_player_caused(amount, php_plugin_bridge::events::CAUSE_MAGIC, None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Quita un efecto concreto y avisa al cliente. Devuelve si existía.
+    pub fn remove_potion_effect(&mut self, effect_id: u32) -> bool {
+        let Some(index) = self
+            .survival
+            .effects
+            .iter()
+            .position(|active| active.id == effect_id)
+        else {
+            return false;
+        };
+        self.survival.effects.remove(index);
+        self.queue_effect_remove(effect_id);
+        self.sync_effect_attributes();
+        true
+    }
+
+    /// `/effect <player> clear`: quita todos los efectos activos.
+    pub fn clear_potion_effects(&mut self) {
+        let ids: Vec<u32> = self
+            .survival
+            .effects
+            .iter()
+            .map(|effect| effect.id)
+            .collect();
+        self.survival.effects.clear();
+        for id in ids {
+            self.queue_effect_remove(id);
+        }
+        self.sync_effect_attributes();
+    }
+
+    /// Tick de efectos: pulso periódico antes de decrementar (PM
+    /// `EffectManager::tick`) y retirada al llegar a cero.
+    pub fn tick_potion_effects(&mut self) {
+        if self.is_dead {
+            return;
+        }
+        let mut pulses: Vec<(u32, u8)> = Vec::new();
+        let mut expired: Vec<u32> = Vec::new();
+        for effect in &mut self.survival.effects {
+            let interval = effects::pulse_interval(effect.id, effect.amplifier);
+            if interval > 0 && effect.duration % interval == 0 {
+                pulses.push((effect.id, effect.amplifier));
+            }
+            effect.duration -= 1;
+            if effect.duration <= 0 {
+                expired.push(effect.id);
+            }
+        }
+        for (id, amplifier) in pulses {
+            self.apply_effect_pulse(id, amplifier);
+        }
+        for id in expired {
+            self.remove_potion_effect(id);
+        }
+    }
+
+    fn apply_effect_pulse(&mut self, effect_id: u32, amplifier: u8) {
+        match effect_id {
+            effects::REGENERATION => {
+                if self.health < self.max_health {
+                    self.health = (self.health + 1.0).min(self.max_health);
+                    self.pending_outgoing
+                        .push(OutgoingPacket::RawWire(set_health_wire(self.health)));
+                    self.sync_effect_attributes();
+                }
+            }
+            effects::POISON => {
+                if self.health > 1.0 {
+                    self.damage_player_caused(1.0, php_plugin_bridge::events::CAUSE_MAGIC, None);
+                }
+            }
+            effects::FATAL_POISON | effects::WITHER => {
+                let _ = amplifier;
+                self.damage_player_caused(1.0, php_plugin_bridge::events::CAUSE_MAGIC, None);
+            }
+            _ => {}
+        }
     }
 
     /// Handles the client's respawn request (0x2D state 2): restores health,
@@ -5529,10 +5759,11 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             writer.write_string(id);
             writer.write_var_u32(0);
         };
+        let movement = 0.1 * effects::movement_multiplier(&self.survival.effects);
         write_attr(&mut writer, 0.0, self.max_health, self.health, 0.0, self.max_health, self.max_health, "minecraft:health");
         write_attr(&mut writer, 0.0, 20.0, self.food, 0.0, 20.0, 20.0, "minecraft:player.hunger");
         write_attr(&mut writer, 0.0, 20.0, self.saturation, 0.0, 20.0, 20.0, "minecraft:player.saturation");
-        write_attr(&mut writer, 0.0, f32::MAX, 0.1, 0.0, f32::MAX, 0.1, "minecraft:movement");
+        write_attr(&mut writer, 0.0, f32::MAX, movement, 0.0, f32::MAX, 0.1, "minecraft:movement");
         write_attr(&mut writer, 0.0, 24791.0, self.xp_level as f32, 0.0, 24791.0, 0.0, "minecraft:player.level");
         write_attr(&mut writer, 0.0, 1.0, self.xp_progress, 0.0, 1.0, 0.0, "minecraft:player.experience");
         writer.write_var_u64(0);
@@ -11046,20 +11277,33 @@ impl SessionManager {
                     message,
                     notify,
                 } => {
-                    // No MobEffect packet path yet: log + broadcast so the
-                    // command feedback is observable. The canonical effect
-                    // registry (`StringToEffectParser`) is still TODO.
-                    if *remove {
-                        debug!("Effect removed from {}: {}", target, effect);
+                    if let Some(session_id) = self.session_id_for(target) {
+                        let mut map = self.sessions.write();
+                        if let Some(session) = map.get_mut(&session_id) {
+                            if *remove {
+                                if effect.is_empty() {
+                                    session.clear_potion_effects();
+                                } else if let Some(id) = effects::effect_id(effect) {
+                                    session.remove_potion_effect(id);
+                                }
+                            } else if let Some(id) = effects::effect_id(effect) {
+                                let duration = duration_secs
+                                    .map(|secs| secs.saturating_mul(20))
+                                    .unwrap_or(i32::MAX);
+                                let potion = PotionEffect {
+                                    id,
+                                    duration,
+                                    amplifier: (*amplifier).clamp(0, 255) as u8,
+                                    // Bedrock `particles` is the inverse of PM's
+                                    // `particles` command argument.
+                                    visible: !particles,
+                                };
+                                session.add_potion_effect(potion);
+                            }
+                            registry_upsert(&self.registry, session);
+                        }
                     } else {
-                        debug!(
-                            "Effect {} * {} on {} ({}s, particles={})",
-                            effect,
-                            amplifier,
-                            target,
-                            duration_secs.map(|s| s.to_string()).unwrap_or_else(|| "infinite".into()),
-                            particles
-                        );
+                        debug!("Effect {} on virtual player {} is not supported", effect, target);
                     }
                     self.broadcast_command_message(notify, message);
                 }
@@ -11669,6 +11913,10 @@ impl SessionManager {
                 if session.survival.hurt_ticks > 0 {
                     session.survival.hurt_ticks -= 1;
                 }
+                if session.is_dead {
+                    continue;
+                }
+                session.tick_potion_effects();
                 if session.is_dead {
                     continue;
                 }
@@ -17793,6 +18041,70 @@ mod placement_item_tests {
         let runtime = session.entity_runtime_id;
         manager.add_session(session);
         runtime
+    }
+
+    #[test]
+    fn poison_effect_pulses_ticks_and_expires() {
+        let manager = SessionManager::new();
+        spawn_survival_test_player(&manager, 1, "Poisoned");
+        {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            session.health = 10.0;
+            session.add_potion_effect(crate::effects::PotionEffect::new(
+                crate::effects::POISON,
+                25,
+                0,
+            ));
+            assert!(session.pending_outgoing.iter().any(|packet| matches!(
+                packet,
+                OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x1C)
+            )));
+            session.tick_potion_effects();
+        }
+        {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            assert_eq!(session.health, 9.0, "poison pulse at duration 25");
+            assert_eq!(session.survival.effects[0].duration, 24);
+            for _ in 0..24 {
+                session.tick_potion_effects();
+            }
+            assert!(session.survival.effects.is_empty(), "effect expired");
+            assert!(session.pending_outgoing.iter().any(|packet| matches!(
+                packet,
+                OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x1C)
+            )));
+        }
+    }
+
+    #[test]
+    fn drinking_speed_potion_applies_effect_and_returns_bottle() {
+        let manager = SessionManager::new();
+        spawn_survival_test_player(&manager, 1, "Drinker");
+        let potion = crate::inventory::item_network_id("minecraft:potion").unwrap();
+        let bottle = crate::inventory::item_network_id("minecraft:glass_bottle").unwrap();
+        {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            session.inventory.clear_contents();
+            session.inventory.set_selected_hotbar_slot(0);
+            let mut stack = ItemStack::new(potion, 1);
+            stack.meta = 14; // Speed 3600 ticks
+            session
+                .inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 0, stack);
+            assert!(session.handle_potion_use());
+            let speed = session
+                .survival
+                .effects
+                .iter()
+                .find(|effect| effect.id == crate::effects::SPEED)
+                .expect("speed active");
+            assert_eq!(speed.duration, 3600);
+            assert_eq!(session.inventory.count_item(bottle, None), 1);
+            assert_eq!(session.inventory.held_item().network_id, bottle);
+        }
     }
 
     #[test]

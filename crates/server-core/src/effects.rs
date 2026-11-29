@@ -41,6 +41,8 @@ pub struct PotionEffect {
     pub id: u32,
     pub duration: i32,
     pub amplifier: u8,
+    /// `EffectInstance::isVisible()`: false hides the particle trail.
+    pub visible: bool,
 }
 
 impl PotionEffect {
@@ -49,6 +51,7 @@ impl PotionEffect {
             id,
             duration,
             amplifier,
+            visible: true,
         }
     }
 
@@ -57,7 +60,13 @@ impl PotionEffect {
             id,
             duration: 0,
             amplifier,
+            visible: true,
         }
+    }
+
+    pub const fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
     }
 
     pub fn is_instant(&self) -> bool {
@@ -243,10 +252,11 @@ pub fn has(effects: &[PotionEffect], id: u32) -> bool {
 /// `50 >> amplifier`; each is floored at one tick.
 pub fn pulse_interval(id: u32, amplifier: u8) -> i32 {
     let base = match id {
-        POISON => 25,
+        POISON | FATAL_POISON => 25,
         WITHER => 40,
         REGENERATION => 50,
-        _ => 20,
+        // PM `Effect::getApplyInterval()` defaults to 0 (no periodic tick).
+        _ => return 0,
     };
     (base >> amplifier.min(5)).max(1)
 }
@@ -301,6 +311,7 @@ mod tests {
 
     #[test]
     fn pulse_interval_halves() {
+        assert_eq!(pulse_interval(SPEED, 0), 0);
         assert_eq!(pulse_interval(POISON, 0), 25);
         assert_eq!(pulse_interval(POISON, 1), 12);
         assert_eq!(pulse_interval(WITHER, 0), 40);
