@@ -17,11 +17,19 @@ use crate::block_drops::{is_speed_compatible, is_tool_compatible};
 use crate::block_info::BreakTool;
 use crate::inventory::item_canonical_name;
 
+/// Ticks de invulnerabilidad que abre cada golpe aceptado
+/// (`Entity::$noDamageTicks = 10`).
+pub const HURT_INVULNERABILITY_TICKS: i32 = 10;
+
 /// Per-player runtime survival timers and status not yet persisted in player JSON.
 #[derive(Debug, Clone, Default)]
 pub struct PlayerSurvivalState {
     /// Invulnerability ticks remaining after taking damage (`Entity::$noDamageTicks`).
     pub hurt_ticks: i32,
+    /// Daño final (post-armadura) del último golpe aceptado. La ventana de
+    /// invulnerabilidad solo absorbe golpes hasta este valor; el exceso se
+    /// vuelve a aplicar y renueva el timer.
+    pub last_hurt_damage: f32,
     /// Accumulated hunger exhaustion (`0.0..4.0`).
     pub exhaustion: f32,
     /// Tick accumulator for natural health regeneration (`0..80`).
@@ -40,6 +48,36 @@ pub struct PlayerSurvivalState {
     pub last_furnace_sync: Option<(i32, i32, i32)>,
     /// Queued PvP attacks `(target_runtime_id, damage)` flushed by `SessionManager::tick`.
     pub pending_player_attacks: Vec<(u64, f32)>,
+}
+
+impl PlayerSurvivalState {
+    /// Filtra un golpe a través de la ventana de invulnerabilidad y devuelve
+    /// el daño que corresponde aplicar, o `None` si el golpe queda absorbido.
+    ///
+    /// Bedrock/vanilla no descartan el golpe entero: durante la inmunidad solo
+    /// se aplica el exceso sobre el daño final del último golpe y la ventana
+    /// se renueva. El daño recordado pasa a ser el del golpe nuevo (no el
+    /// exceso), igual que `LivingEntity::$lastHurt` en Java. El llamador ya
+    /// aplicó la reducción de armadura y excluye las causas que ignoran la
+    /// inmunidad (vacío/suicidio).
+    pub fn absorb_hurt(&mut self, final_damage: f32) -> Option<f32> {
+        if !(final_damage > 0.0) {
+            return None;
+        }
+        if self.hurt_ticks > 0 {
+            if final_damage <= self.last_hurt_damage {
+                return None;
+            }
+            let excess = final_damage - self.last_hurt_damage;
+            self.last_hurt_damage = final_damage;
+            self.hurt_ticks = HURT_INVULNERABILITY_TICKS;
+            Some(excess)
+        } else {
+            self.last_hurt_damage = final_damage;
+            self.hurt_ticks = HURT_INVULNERABILITY_TICKS;
+            Some(final_damage)
+        }
+    }
 }
 
 /// Complete durability limit of `network_id` (`anvil::max_durability` plus full
@@ -1123,5 +1161,42 @@ mod tests {
         assert_eq!(apply_armor_damage_reduction(10.0, &armor, CAUSE_VOID), 10.0);
         assert!(damage_worn_armor(&mut armor, 10.0, CAUSE_ENTITY_ATTACK));
         assert_eq!(armor[1].meta, 2);
+    }
+
+    #[test]
+    fn invulnerability_window_applies_only_the_excess_and_renews_the_timer() {
+        let mut survival = PlayerSurvivalState::default();
+
+        // Primer golpe: daño final completo y ventana de 10 ticks.
+        let first = survival.absorb_hurt(5.44).expect("primer golpe aplica");
+        assert!((first - 5.44).abs() < 1e-5);
+        assert_eq!(survival.hurt_ticks, HURT_INVULNERABILITY_TICKS);
+        assert!((survival.last_hurt_damage - 5.44).abs() < 1e-5);
+
+        // Un golpe igual o menor se cancela y no renueva la ventana.
+        survival.hurt_ticks = 3;
+        assert_eq!(survival.absorb_hurt(5.0), None);
+        assert_eq!(survival.absorb_hurt(5.44), None);
+        assert_eq!(survival.hurt_ticks, 3, "un golpe absorbido no renueva el timer");
+        assert!((survival.last_hurt_damage - 5.44).abs() < 1e-5);
+
+        // Un golpe mayor solo aplica el exceso, renueva el timer y recuerda
+        // el daño nuevo completo.
+        let excess = survival.absorb_hurt(8.0).expect("el exceso se aplica");
+        assert!((excess - 2.56).abs() < 1e-4);
+        assert_eq!(survival.hurt_ticks, HURT_INVULNERABILITY_TICKS);
+        assert!((survival.last_hurt_damage - 8.0).abs() < 1e-6);
+
+        // Repetir el mismo golpe ahora queda absorbido.
+        assert_eq!(survival.absorb_hurt(8.0), None);
+
+        // Cerrada la ventana, vuelve el daño completo.
+        survival.hurt_ticks = 0;
+        assert_eq!(survival.absorb_hurt(8.0), Some(8.0));
+        assert_eq!(survival.hurt_ticks, HURT_INVULNERABILITY_TICKS);
+
+        // Daño no positivo nunca aplica.
+        assert_eq!(survival.absorb_hurt(0.0), None);
+        assert_eq!(survival.absorb_hurt(-1.0), None);
     }
 }

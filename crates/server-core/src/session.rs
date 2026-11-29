@@ -5022,22 +5022,33 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         if damage <= 0.0 || self.is_dead || self.gamemode == 1 || self.gamemode == 3 {
             return false;
         }
-        if self.survival.hurt_ticks > 0
-            && !matches!(
-                cause,
-                php_plugin_bridge::events::CAUSE_VOID | php_plugin_bridge::events::CAUSE_SUICIDE
-            )
-        {
-            return false;
-        }
-        // `Living::setLastDamageCause()`: the most recent event owns the death
-        // message, so environmental damage clears any previous killer.
-        self.last_damage_cause = cause;
-        self.last_damage_by = damager
+        // El vacío y el suicidio ignoran la ventana de invulnerabilidad, como
+        // la exclusión de CAUSE_SUICIDE en `Living::attack()`.
+        let ignores_invulnerability = matches!(
+            cause,
+            php_plugin_bridge::events::CAUSE_VOID | php_plugin_bridge::events::CAUSE_SUICIDE
+        );
+        let damager_name = damager
             .as_ref()
             .and_then(|d| d.get("name_tag"))
             .and_then(|name| name.as_str())
             .map(str::to_string);
+        // Igual que PM, un golpe que no supera el daño recordado se descarta
+        // antes de disparar el evento: los plugins no deben ver golpes que la
+        // inmunidad absorbe. Se compara ya con la armadura aplicada.
+        if !ignores_invulnerability && self.survival.hurt_ticks > 0 {
+            let pre_event_final = crate::survival::apply_armor_damage_reduction(
+                damage,
+                self.inventory.armor_slots(),
+                cause,
+            );
+            if pre_event_final <= self.survival.last_hurt_damage {
+                return false;
+            }
+        }
+        // El evento se dispara antes de la comprobación definitiva: los
+        // plugins pueden modificar el daño y la diferencia se recalcula con el
+        // valor final, después de armadura.
         let Some(base_damage) =
             self.fire_damage_event(self.player_entity_json(), cause, damage, damager, None)
         else {
@@ -5054,6 +5065,26 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         if reduced <= 0.0 {
             return false;
         }
+        // Bedrock/vanilla: si el golpe no supera al que abrió la inmunidad se
+        // cancela; si la supera, solo se aplica el exceso y se renueva el
+        // timer (`PlayerSurvivalState::absorb_hurt`).
+        let applied = if ignores_invulnerability {
+            self.survival.last_hurt_damage = reduced;
+            self.survival.hurt_ticks = crate::survival::HURT_INVULNERABILITY_TICKS;
+            reduced
+        } else {
+            match self.survival.absorb_hurt(reduced) {
+                Some(applied) => applied,
+                None => return false,
+            }
+        };
+        // `Living::setLastDamageCause()`: solo un golpe que aplica daño
+        // reemplaza al killer anterior; los golpes absorbidos no lo tocan.
+        self.last_damage_cause = cause;
+        self.last_damage_by = damager_name;
+        // El desgaste de armadura usa el daño base del evento aceptado, como
+        // `Living::damageArmor($source->getBaseDamage())`. Un golpe absorbido
+        // ya salió arriba y no desgasta nada.
         if crate::survival::damage_worn_armor(
             self.inventory.armor_slots_mut(),
             base_damage,
@@ -5065,9 +5096,8 @@ fn block_state_for_item(name: &str) -> Option<u32> {
                     self.inventory.armor_slots(),
                 )));
         }
-        self.survival.hurt_ticks = 10;
         self.add_exhaustion(0.1);
-        self.health = (self.health - reduced).clamp(0.0, self.max_health);
+        self.health = (self.health - applied).clamp(0.0, self.max_health);
         if self.health <= 0.0 {
             self.kill_player();
             return true;
@@ -5174,11 +5204,43 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         )
     }
 
-    /// Bedrock critical hit: falling, not flying and not in water. Unlike
-    /// Java/PMMP (`Player.php:2018`), sprinting does not cancel the crit in
-    /// Bedrock: it can happen together with a sprint-knockback attack.
+    /// Crítico de Bedrock: hay que estar cayendo, no volar, no estar bajo el
+    /// agua y no estar dentro de un bloque escalable. A diferencia de
+    /// Java/PMMP (`Player.php:2018`), en Bedrock el sprint no cancela el
+    /// crítico: puede combinarse con el golpe de sprint-knockback. Tampoco se
+    /// modelan ceguera ni slow falling porque esos efectos aún no existen.
     fn is_critical_hit(&self) -> bool {
-        self.fall_distance > 0.0 && !self.is_flying && !self.is_underwater()
+        self.fall_distance > 0.0
+            && !self.is_flying
+            && !self.is_underwater()
+            && !self.is_in_climbable_block()
+    }
+
+    /// `Entity::onClimbable()`: escaleras, enredaderas y cobwebs en los pies o
+    /// a la altura de los ojos. Una trampilla abierta tampoco permite el
+    /// crítico cuando hay una escalera en la misma columna (el truco de
+    /// colgarse de la escalera bajo la trampilla).
+    fn is_in_climbable_block(&self) -> bool {
+        let x = self.position.x.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        let feet_y = (self.position.y + 0.1).floor() as i32;
+        let eye_y = (self.position.y + EYE_HEIGHT).floor() as i32;
+        [feet_y, eye_y].into_iter().any(|y| {
+            let block = self.world.block_at(x, y, z);
+            let Some(name) = bedrock_world::block_states::state_name(block) else {
+                return false;
+            };
+            if matches!(name, "ladder" | "vine" | "web") {
+                return true;
+            }
+            let is_trapdoor = name == "trapdoor" || name.ends_with("_trapdoor");
+            is_trapdoor
+                && bedrock_world::block_states::bool_property(block, "open_bit").unwrap_or(false)
+                && [-1, 0, 1].iter().any(|dy| {
+                    bedrock_world::block_states::state_name(self.world.block_at(x, y + dy, z))
+                        == Some("ladder")
+                })
+        })
     }
 
     /// `Player::canInteract($entity->getLocation(), MAX_REACH_DISTANCE_ENTITY_INTERACTION)`:
@@ -5187,20 +5249,26 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         can_reach_position(self.eye_position(), position)
     }
 
-    /// `Living::knockBack()` against a player: the server does not own player
-    /// motion, so the impulse is pushed as `SetActorMotionPacket` and the
-    /// client integrates it. `force` defaults to 0.4 and the vertical
-    /// component is capped at it, like PM.
+    /// `Living::knockBack()` contra un jugador. PM parte del movimiento actual
+    /// (`motion / 2`), le suma el impulso horizontal normalizado con fuerza 0.4
+    /// y limita el componente vertical a 0.4. El servidor no simula el
+    /// movimiento del jugador (Bedrock lo integra en el cliente y no lo envía
+    /// en `PlayerAuthInput`), así que la mitad de la velocidad existente no se
+    /// puede sumar: el `SetActorMotionPacket` lleva solo el impulso nuevo. Es
+    /// una limitación del transporte, no una diferencia de fórmula.
     pub fn knock_back_from(&mut self, source: (f32, f32, f32), force: f32) {
         let dx = self.position.x - source.0;
         let dz = self.position.z - source.2;
         let length = (dx * dx + dz * dz).sqrt();
-        let (nx, nz) = if length > 1e-4 {
-            (dx / length, dz / length)
-        } else {
-            (0.0, 1.0)
-        };
-        let velocity = Vector3f::new(nx * force, force.min(0.4), nz * force);
+        if length <= 0.0 {
+            // PM: `if($f <= 0) return;` — sin dirección horizontal no hay empuje.
+            return;
+        }
+        // `$f = 1 / $f`, luego `+ $x * $f * $force`: horizontal normalizado.
+        let nx = dx / length;
+        let nz = dz / length;
+        let vertical = force.min(0.4);
+        let velocity = Vector3f::new(nx * force, vertical, nz * force);
         self.pending_outgoing
             .push(OutgoingPacket::RawWire(crate::packets_wire::set_actor_motion_wire(
                 self.entity_runtime_id,
@@ -6103,19 +6171,23 @@ impl SessionManager {
         cause: i32,
         killer: Option<&str>,
     ) -> f32 {
-        if let Some(killer) = killer {
-            vp.last_damage_by = Some(killer.to_string());
-        } else if !matches!(
-            cause,
-            php_plugin_bridge::events::CAUSE_ENTITY_ATTACK
-                | php_plugin_bridge::events::CAUSE_PROJECTILE
-                | php_plugin_bridge::events::CAUSE_ENTITY_EXPLOSION
-        ) {
-            // Environmental damage owns the death message, like
-            // `Living::setLastDamageCause()`.
-            vp.last_damage_by = None;
-        }
         let applied = vp.apply_damage(raw_damage, cause);
+        // `Living::setLastDamageCause()`: solo un golpe que aplica daño
+        // reemplaza al killer anterior; los absorbidos no lo tocan.
+        if applied > 0.0 {
+            if let Some(killer) = killer {
+                vp.last_damage_by = Some(killer.to_string());
+            } else if !matches!(
+                cause,
+                php_plugin_bridge::events::CAUSE_ENTITY_ATTACK
+                    | php_plugin_bridge::events::CAUSE_PROJECTILE
+                    | php_plugin_bridge::events::CAUSE_ENTITY_EXPLOSION
+            ) {
+                // Environmental damage owns the death message, like
+                // `Living::setLastDamageCause()`.
+                vp.last_damage_by = None;
+            }
+        }
         if applied > 0.0 && vp.is_dead {
             let position = Vector3f::new(vp.x as f32, vp.y as f32, vp.z as f32);
             for item in vp.inventory.clear_contents() {
@@ -13793,18 +13865,20 @@ fn death_message_for(name: &str, cause: i32, killer: Option<&str>) -> String {
     .unwrap_or_else(|| format!("{name} died"))
 }
 
-/// Eye-to-target reach used by the packet handler and the deferred
-/// player-vs-player hit queue: `Player::canInteract()` with
-/// `MAX_REACH_DISTANCE_ENTITY_INTERACTION` (8 blocks).
+/// Alcance usado por el packet handler y la cola de golpes PvP diferidos:
+/// `Player::canInteract()` con `MAX_REACH_DISTANCE_ENTITY_INTERACTION`
+/// (8 bloques).
 ///
-/// PM uses 8 as a lag/anti-cheat *tolerance*, not as vanilla reach: Bedrock
-/// survival entity reach is about 2.9 blocks
-/// (minecraft.wiki/w/Interaction_range). Keeping it matches PM, but a
-/// modified client can hit at roughly 2.7x the vanilla distance.
-fn can_reach_position(eye: Vector3f, position: Vector3f) -> bool {
-    let dx = position.x - eye.x;
-    let dy = position.y - eye.y;
-    let dz = position.z - eye.z;
+/// La distancia se mide desde los ojos del atacante hasta `getLocation()` del
+/// objetivo (sus pies), no hasta sus ojos, igual que PM. Los 8 bloques son la
+/// *tolerancia* anti-lag de PM, no el alcance vanilla: el alcance de entidades
+/// en Bedrock survival ronda 2.9 bloques
+/// (minecraft.wiki/w/Interaction_range). Se mantiene para no divergir de PM,
+/// pero un cliente modificado puede golpear a ~2.7x la distancia vanilla.
+fn can_reach_position(eye: Vector3f, target_position: Vector3f) -> bool {
+    let dx = target_position.x - eye.x;
+    let dy = target_position.y - eye.y;
+    let dz = target_position.z - eye.z;
     dx * dx + dy * dy + dz * dz <= 8.0 * 8.0
 }
 
@@ -18333,6 +18407,334 @@ mod placement_item_tests {
             .lock()
             .iter()
             .any(|line| line == "JavaVictim was slain by Knight"));
+    }
+
+    /// Paquetes `SetActorMotion` (0x28) acumulados en una sesión.
+    fn client_knockbacks(session: &PlayerSession) -> usize {
+        session
+            .pending_outgoing
+            .iter()
+            .filter(|packet| {
+                matches!(packet, OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x28))
+            })
+            .count()
+    }
+
+    /// Última velocidad de knockback enviada al cliente, si la hay.
+    fn last_knockback_motion(session: &PlayerSession) -> Option<Vector3f> {
+        session
+            .pending_outgoing
+            .iter()
+            .rev()
+            .find_map(|packet| {
+                let OutgoingPacket::RawWire(bytes) = packet else {
+                    return None;
+                };
+                if bytes.first() != Some(&0x28) {
+                    return None;
+                }
+                let mut reader = bedrock_protocol::binary::Reader::new(&bytes[1..]);
+                let _runtime = reader.read_var_u64().ok()?;
+                Vector3f::read(&mut reader).ok()
+            })
+    }
+
+    #[test]
+    fn pvp_invulnerability_applies_the_excess_and_knocks_back_only_on_damage() {
+        use bedrock_protocol::packets::inventory_transaction::{
+            UseItemOnEntityData, ACTION_ATTACK,
+        };
+
+        let manager = SessionManager::new();
+        let _attacker = spawn_survival_test_player(&manager, 1, "Attacker");
+        let defender_runtime = spawn_survival_test_player(&manager, 2, "Defender");
+        let sword = crate::inventory::item_network_id("minecraft:diamond_sword").unwrap();
+
+        let attack = |manager: &SessionManager, critical: bool| {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            // Atacante un bloque al oeste: el knockback tiene dirección.
+            session.position = Vector3f::new(1.5, 80.0, 3.5);
+            session
+                .inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 0, ItemStack::new(sword, 1));
+            session.fall_distance = if critical { 2.0 } else { 0.0 };
+            session.on_ground = !critical;
+            session.handle_inventory_transaction(InventoryTransactionPacket {
+                request_id: 0,
+                request_changed_slots: None,
+                actions: vec![],
+                data: TransactionData::UseItemOnEntity(UseItemOnEntityData {
+                    actor_runtime_id: defender_runtime,
+                    action_type: ACTION_ATTACK,
+                    hotbar_slot: 0,
+                    hand: 0,
+                    item_in_hand: ItemStack::new(sword, 1),
+                    player_position: (1.5, 80.0, 3.5),
+                    click_position: (2.5, 81.0, 3.5),
+                }),
+            });
+        };
+
+        // Primer golpe normal: 8.0 al defensor sin armadura.
+        attack(&manager, false);
+        manager.tick();
+        {
+            let sessions = manager.sessions.read();
+            let target = sessions.get(&2).unwrap();
+            assert!((target.health - 12.0).abs() < 0.01);
+            assert_eq!(
+                target.survival.hurt_ticks,
+                crate::survival::HURT_INVULNERABILITY_TICKS
+            );
+            assert_eq!(client_knockbacks(target), 1, "el primer golpe empuja");
+        }
+
+        // El mismo daño dentro de la ventana se cancela: no daña ni empuja.
+        attack(&manager, false);
+        manager.tick();
+        {
+            let sessions = manager.sessions.read();
+            let target = sessions.get(&2).unwrap();
+            assert!(
+                (target.health - 12.0).abs() < 0.01,
+                "el golpe igual no debe dañar"
+            );
+            assert_eq!(client_knockbacks(target), 1, "sin daño no hay knockback");
+            assert!(target.survival.hurt_ticks > 0);
+        }
+
+        // El crítico (12.0) supera el daño recordado (8.0): aplica el exceso
+        // de 4.0, renueva la ventana y vuelve a empujar.
+        attack(&manager, true);
+        manager.tick();
+        {
+            let sessions = manager.sessions.read();
+            let target = sessions.get(&2).unwrap();
+            assert!((target.health - 8.0).abs() < 0.01);
+            assert_eq!(client_knockbacks(target), 2, "el exceso sí empuja");
+            assert_eq!(
+                target.survival.hurt_ticks,
+                crate::survival::HURT_INVULNERABILITY_TICKS
+            );
+            assert!((target.survival.last_hurt_damage - 12.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn absorbed_hits_do_not_wear_armor_or_kill() {
+        let manager = SessionManager::new();
+        let _ = spawn_survival_test_player(&manager, 1, "Tank");
+        let chest = crate::inventory::item_network_id("minecraft:diamond_chestplate").unwrap();
+        let mut sessions = manager.sessions.write();
+        let target = sessions.get_mut(&1).unwrap();
+        target
+            .inventory
+            .set_window_slot(WINDOW_ID_ARMOR, 1, ItemStack::new(chest, 1));
+
+        // 8.0 con 8 puntos de defensa -> 5.44 finales y 2 de desgaste.
+        assert!(target.damage_player_caused(8.0, CAUSE_ENTITY_ATTACK, None));
+        assert!((target.health - 14.56).abs() < 0.01);
+        assert_eq!(
+            target.survival.hurt_ticks,
+            crate::survival::HURT_INVULNERABILITY_TICKS
+        );
+        assert_eq!(target.inventory.armor_slots()[1].meta, 2);
+
+        // Golpe igual con la vida al mínimo: absorbido, sin desgaste ni muerte.
+        target.health = 1.0;
+        assert!(!target.damage_player_caused(8.0, CAUSE_ENTITY_ATTACK, None));
+        assert_eq!(target.health, 1.0);
+        assert_eq!(target.inventory.armor_slots()[1].meta, 2);
+        assert!(!target.is_dead);
+
+        // El exceso atraviesa la ventana y esta vez sí mata.
+        assert!(target.damage_player_caused(12.0, CAUSE_ENTITY_ATTACK, None));
+        assert!(target.is_dead);
+    }
+
+    #[test]
+    fn critical_hits_are_suppressed_inside_climbable_blocks() {
+        use bedrock_protocol::packets::inventory_transaction::{
+            UseItemOnEntityData, ACTION_ATTACK,
+        };
+        use bedrock_world::block_states;
+
+        let manager = SessionManager::new();
+        let _attacker = spawn_survival_test_player(&manager, 1, "Climber");
+        let defender_runtime = spawn_survival_test_player(&manager, 2, "Victim");
+        let sword = crate::inventory::item_network_id("minecraft:diamond_sword").unwrap();
+
+        let attack = |manager: &SessionManager| {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            session
+                .inventory
+                .set_window_slot(WINDOW_ID_INVENTORY, 0, ItemStack::new(sword, 1));
+            session.fall_distance = 2.0;
+            session.on_ground = false;
+            session.handle_inventory_transaction(InventoryTransactionPacket {
+                request_id: 0,
+                request_changed_slots: None,
+                actions: vec![],
+                data: TransactionData::UseItemOnEntity(UseItemOnEntityData {
+                    actor_runtime_id: defender_runtime,
+                    action_type: ACTION_ATTACK,
+                    hotbar_slot: 0,
+                    hand: 0,
+                    item_in_hand: ItemStack::new(sword, 1),
+                    player_position: (2.5, 80.0, 3.5),
+                    click_position: (2.5, 81.0, 3.5),
+                }),
+            });
+        };
+        let reset_target = |manager: &SessionManager| {
+            let mut sessions = manager.sessions.write();
+            let target = sessions.get_mut(&2).unwrap();
+            target.health = 20.0;
+            target.survival.hurt_ticks = 0;
+            target.survival.last_hurt_damage = 0.0;
+        };
+        let damage_of_next_hit = |manager: &SessionManager| -> f32 {
+            attack(manager);
+            manager.tick();
+            20.0 - manager.sessions.read().get(&2).unwrap().health
+        };
+
+        // Control en el aire: el crítico suma el 50%.
+        manager.world().set_block(2, 80, 3, AIR);
+        manager.world().set_block(2, 81, 3, AIR);
+        // Escaleras y enredaderas necesitan un bloque sólido al lado; sin él
+        // la física de soporte las rompe antes del golpe.
+        let stone = block_states::network_id("stone").unwrap();
+        manager.world().set_block(2, 80, 4, stone);
+        manager.world().set_block(2, 79, 4, stone);
+        reset_target(&manager);
+        assert!(
+            (damage_of_next_hit(&manager) - 12.0).abs() < 0.01,
+            "en el aire el crítico aplica 12.0"
+        );
+
+        for name in ["ladder", "vine", "web"] {
+            let block = block_states::network_id(name).unwrap();
+            manager.world().set_block(2, 80, 3, block);
+            assert_eq!(
+                block_states::state_name(manager.world().block_at(2, 80, 3)),
+                Some(name),
+                "el bloque debe seguir siendo {name} antes del golpe"
+            );
+            reset_target(&manager);
+            let damage = damage_of_next_hit(&manager);
+            assert!(
+                (damage - 8.0).abs() < 0.01,
+                "{name} debe cancelar el crítico (daño={damage}, bloque={:?}, pos={:?})",
+                block_states::state_name(manager.world().block_at(2, 80, 3)),
+                manager.sessions.read().get(&1).unwrap().position
+            );
+        }
+
+        // Trampilla abierta con escalera en la misma columna: tampoco critica.
+        let trapdoor = block_states::network_id("trapdoor").unwrap();
+        let open_trapdoor = block_states::with_property(trapdoor, "open_bit", "true").unwrap();
+        let ladder = block_states::network_id("ladder").unwrap();
+        manager.world().set_block(2, 80, 3, open_trapdoor);
+        manager.world().set_block(2, 79, 3, ladder);
+        reset_target(&manager);
+        assert!(
+            (damage_of_next_hit(&manager) - 8.0).abs() < 0.01,
+            "trampilla abierta con escalera cancela el crítico"
+        );
+
+        // Trampilla cerrada: no es escalable aunque haya escalera debajo.
+        manager.world().set_block(2, 80, 3, trapdoor);
+        reset_target(&manager);
+        assert!(
+            (damage_of_next_hit(&manager) - 12.0).abs() < 0.01,
+            "la trampilla cerrada no es escalable"
+        );
+
+        // Trampilla abierta sin escalera: sigue sin ser escalable.
+        manager.world().set_block(2, 80, 3, open_trapdoor);
+        manager.world().set_block(2, 79, 3, AIR);
+        reset_target(&manager);
+        assert!(
+            (damage_of_next_hit(&manager) - 12.0).abs() < 0.01,
+            "la trampilla abierta sola no es escalable"
+        );
+    }
+
+    #[test]
+    fn player_knockback_uses_pm_normalized_horizontal_force() {
+        let manager = SessionManager::new();
+        let _ = spawn_survival_test_player(&manager, 1, "Victim");
+        let mut sessions = manager.sessions.write();
+        let victim = sessions.get_mut(&1).unwrap();
+
+        // Atacante al oeste: el empuje va hacia +X con fuerza 0.4.
+        victim.pending_outgoing.clear();
+        victim.knock_back_from((0.5, 80.0, 3.5), 0.4);
+        let motion = last_knockback_motion(victim).expect("knockback");
+        assert!((motion.x - 0.4).abs() < 1e-5);
+        assert!((motion.y - 0.4).abs() < 1e-5);
+        assert!(motion.z.abs() < 1e-5);
+
+        // Diagonal: la horizontal se normaliza antes de multiplicar por 0.4.
+        victim.pending_outgoing.clear();
+        victim.knock_back_from((1.5, 80.0, 2.5), 0.4);
+        let diagonal = last_knockback_motion(victim).expect("knockback diagonal");
+        assert!((diagonal.x - 0.282_842_7).abs() < 1e-4);
+        assert!((diagonal.z - 0.282_842_7).abs() < 1e-4);
+
+        // Sin dirección horizontal PM no aplica empuje.
+        victim.pending_outgoing.clear();
+        victim.knock_back_from((2.5, 80.0, 3.5), 0.4);
+        assert!(
+            last_knockback_motion(victim).is_none(),
+            "sin dirección horizontal no hay knockback"
+        );
+    }
+
+    #[test]
+    fn reach_check_goes_from_the_eyes_to_the_target_feet_with_pm_tolerance() {
+        let eye = Vector3f::new(0.5, 81.62, 0.5);
+
+        // 8 bloques exactos entran (<= 8) y 8.01 no.
+        assert!(can_reach_position(eye, Vector3f::new(8.5, 81.62, 0.5)));
+        assert!(!can_reach_position(eye, Vector3f::new(8.51, 81.62, 0.5)));
+
+        // La tolerancia de PM (8) no es el alcance vanilla (~2.9): 5 bloques
+        // también se aceptan.
+        assert!(can_reach_position(eye, Vector3f::new(5.5, 81.62, 0.5)));
+
+        // Se mide hasta los pies del objetivo, no hasta sus ojos: a 7.95
+        // horizontales los pies (1.62 por debajo) quedan fuera de 8, mientras
+        // que un punto a la altura de los ojos sí entraría.
+        assert!(!can_reach_position(eye, Vector3f::new(8.45, 80.0, 0.5)));
+        assert!(can_reach_position(eye, Vector3f::new(8.45, 81.62, 0.5)));
+    }
+
+    #[test]
+    fn climbable_block_detection_reads_the_world_state() {
+        use bedrock_world::block_states;
+
+        let manager = SessionManager::new();
+        let _ = spawn_survival_test_player(&manager, 1, "Climber");
+        let stone = block_states::network_id("stone").unwrap();
+        assert!(manager.world().set_block(2, 80, 4, stone));
+        let ladder = block_states::network_id("ladder").unwrap();
+        assert!(manager.world().set_block(2, 80, 3, ladder));
+        let sessions = manager.sessions.read();
+        let session = sessions.get(&1).unwrap();
+        assert_eq!(
+            block_states::state_name(session.world.block_at(2, 80, 3)),
+            Some("ladder")
+        );
+        assert!(
+            session.is_in_climbable_block(),
+            "pos={:?}, block={:?}",
+            session.position,
+            block_states::state_name(session.world.block_at(2, 80, 3))
+        );
     }
 }
 

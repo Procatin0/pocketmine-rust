@@ -14,8 +14,8 @@ use crate::inventory::{
     WINDOW_ID_OFFHAND, item_canonical_name, max_stack_size, resolve_item,
 };
 use crate::survival::{
-    FurnaceState, PlayerSurvivalState, apply_armor_damage_reduction, damage_worn_armor,
-    total_xp_points,
+    FurnaceState, HURT_INVULNERABILITY_TICKS, PlayerSurvivalState, apply_armor_damage_reduction,
+    damage_worn_armor, total_xp_points,
 };
 use crate::world_state::WorldState;
 
@@ -236,34 +236,42 @@ impl VirtualPlayerState {
         if raw_damage <= 0.0 || self.is_dead || self.gamemode == 1 || self.gamemode == 3 {
             return 0.0;
         }
-        if self.survival.hurt_ticks > 0
-            && !matches!(
-                cause,
-                php_plugin_bridge::events::CAUSE_VOID | php_plugin_bridge::events::CAUSE_SUICIDE
-            )
-        {
-            return 0.0;
-        }
+        let ignores_invulnerability = matches!(
+            cause,
+            php_plugin_bridge::events::CAUSE_VOID | php_plugin_bridge::events::CAUSE_SUICIDE
+        );
         let reduced = apply_armor_damage_reduction(raw_damage, self.inventory.armor_slots(), cause);
         if reduced <= 0.0 {
             return 0.0;
         }
+        // Bedrock/vanilla: durante la inmunidad solo se aplica el exceso sobre
+        // el último golpe; si no lo supera, el golpe se cancela y no desgasta
+        // armadura (ver `PlayerSurvivalState::absorb_hurt`).
+        let applied = if ignores_invulnerability {
+            self.survival.last_hurt_damage = reduced;
+            self.survival.hurt_ticks = HURT_INVULNERABILITY_TICKS;
+            reduced
+        } else {
+            match self.survival.absorb_hurt(reduced) {
+                Some(applied) => applied,
+                None => return 0.0,
+            }
+        };
         if damage_worn_armor(self.inventory.armor_slots_mut(), raw_damage, cause) {
             self.bump_player_inv();
         }
-        self.survival.hurt_ticks = 10;
-        self.health = (self.health - reduced).clamp(0.0, self.max_health);
+        self.health = (self.health - applied).clamp(0.0, self.max_health);
         if self.health <= 0.0 {
             self.is_dead = true;
         }
-        reduced
+        applied
     }
 
     pub fn kill(&mut self) {
         self.health = 0.0;
         self.is_dead = true;
         self.survival.fire_ticks = 0;
-        self.survival.hurt_ticks = 10;
+        self.survival.hurt_ticks = HURT_INVULNERABILITY_TICKS;
     }
 
     pub fn respawn(&mut self, world_spawn: (f64, f64, f64)) -> (f64, f64, f64) {
