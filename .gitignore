@@ -48,6 +48,10 @@ crates/bedrock-world/data/*
 .vanilla_data/
 .vanilla_cache/
 
+# Java registry/tag dumps (Mojang server.jar data; local only, never committed)
+crates/java-protocol/resources/*
+!crates/java-protocol/resources/README.md
+
 
 # Local reference checkouts and scratch artefacts
 /vendor/

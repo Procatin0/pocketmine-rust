@@ -16,6 +16,7 @@
 //! exactly like PHP arrays.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
@@ -63,40 +64,32 @@ fn version_name(protocol: i32) -> Option<&'static str> {
         .map(|(_, n)| *n)
 }
 
-fn registry_json(protocol: i32) -> Option<&'static str> {
-    match protocol {
-        769 => Some(include_str!("../resources/registry/769.json")),
-        770 => Some(include_str!("../resources/registry/770.json")),
-        773 => Some(include_str!("../resources/registry/773.json")),
-        774 => Some(include_str!("../resources/registry/774.json")),
-        775 => Some(include_str!("../resources/registry/775.json")),
-        777 => Some(include_str!("../resources/registry/777.json")),
-        _ => None,
-    }
+/// Local-only Java registry data directory.
+///
+/// These JSON tables are dumped from a Mojang `server.jar` by the JavaBridge
+/// tooling; the EULA does not allow us to redistribute them. Copy them from
+/// your own `plugins/JavaBridge/resources` (or point this env var there).
+fn resources_dir() -> PathBuf {
+    std::env::var_os("POCKETMINE_JAVA_RESOURCES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"))
 }
 
-fn tags_json(protocol: i32) -> Option<&'static str> {
-    match protocol {
-        769 => Some(include_str!("../resources/tags/769.json")),
-        770 => Some(include_str!("../resources/tags/770.json")),
-        773 => Some(include_str!("../resources/tags/773.json")),
-        774 => Some(include_str!("../resources/tags/774.json")),
-        775 => Some(include_str!("../resources/tags/775.json")),
-        777 => Some(include_str!("../resources/tags/777.json")),
-        _ => None,
-    }
+fn resource_json(kind: &str, protocol: i32) -> Option<String> {
+    let path = resources_dir().join(kind).join(format!("{protocol}.json"));
+    std::fs::read_to_string(path).ok()
 }
 
-fn tag_members_json(protocol: i32) -> Option<&'static str> {
-    match protocol {
-        769 => Some(include_str!("../resources/tag_members/769.json")),
-        770 => Some(include_str!("../resources/tag_members/770.json")),
-        773 => Some(include_str!("../resources/tag_members/773.json")),
-        774 => Some(include_str!("../resources/tag_members/774.json")),
-        775 => Some(include_str!("../resources/tag_members/775.json")),
-        777 => Some(include_str!("../resources/tag_members/777.json")),
-        _ => None,
-    }
+fn registry_json(protocol: i32) -> Option<String> {
+    resource_json("registry", protocol)
+}
+
+fn tags_json(protocol: i32) -> Option<String> {
+    resource_json("tags", protocol)
+}
+
+fn tag_members_json(protocol: i32) -> Option<String> {
+    resource_json("tag_members", protocol)
 }
 
 #[derive(Debug, Clone)]
@@ -700,7 +693,7 @@ impl ModernProfile {
             39
         };
         if let Some(raw) = registry_json(self.protocol) {
-            if let Ok(decoded) = serde_json::from_str::<Value>(raw) {
+            if let Ok(decoded) = serde_json::from_str::<Value>(&raw) {
                 if let Some(regs) = decoded.get("registries").and_then(Value::as_array) {
                     'outer: for registry in regs {
                         if registry.get("id").and_then(Value::as_str)
@@ -739,7 +732,7 @@ impl ModernProfile {
                 format!("resources/registry/{}.json", self.protocol),
             )
         })?;
-        let decoded: Value = serde_json::from_str(raw).map_err(|_| {
+        let decoded: Value = serde_json::from_str(&raw).map_err(|_| {
             ModernError::MissingRegistries(
                 self.name.to_string(),
                 format!("resources/registry/{}.json", self.protocol),
@@ -806,7 +799,7 @@ impl ModernProfile {
         }
         let raw = tag_members_json(self.protocol);
         let table = raw
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .unwrap_or_else(|| serde_json::json!({"registries": {}}));
         tag_members_cache()
             .lock()
@@ -862,7 +855,7 @@ impl ModernProfile {
                 format!("resources/tags/{}.json", self.protocol),
             )
         })?;
-        let decoded: Value = serde_json::from_str(raw).map_err(|_| {
+        let decoded: Value = serde_json::from_str(&raw).map_err(|_| {
             ModernError::MissingTags(
                 self.name.to_string(),
                 format!("resources/tags/{}.json", self.protocol),
@@ -1243,7 +1236,10 @@ mod tests {
         assert_eq!(p775.id("update_time"), 113);
         let p777 = ModernProfile::for_protocol(777).unwrap();
         assert_eq!(p777.id("update_time"), 115);
-        assert_eq!(p777.update_time_payload(6000, true), p775.update_time_payload(6000, true));
+        assert_eq!(
+            p777.update_time_payload(6000, true),
+            p775.update_time_payload(6000, true)
+        );
         let mut o769 = 0;
         assert_eq!(
             protocol::read_var_int(&p769.update_time_frame(6000, true), &mut o769),

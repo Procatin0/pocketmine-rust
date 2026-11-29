@@ -26,7 +26,8 @@ mod salts {
     /// `md5("minecraft:aquifer_barrier")`.
     pub const AQUIFER_BARRIER: (u64, u64) = (0xe170fda6_c51d093f, 0x134f3e4b_c3f40b0c);
     /// `md5("minecraft:aquifer_fluid_level_floodedness")`.
-    pub const AQUIFER_FLUID_LEVEL_FLOODEDNESS: (u64, u64) = (0x1b5d4f85_fdc2d89e, 0x22c7e3e6_11bf67c6);
+    pub const AQUIFER_FLUID_LEVEL_FLOODEDNESS: (u64, u64) =
+        (0x1b5d4f85_fdc2d89e, 0x22c7e3e6_11bf67c6);
     /// `md5("minecraft:aquifer_fluid_level_spread")`.
     pub const AQUIFER_FLUID_LEVEL_SPREAD: (u64, u64) = (0x08f136f4_7cd9aaa2, 0x3666182f_5fa0ac6f);
     /// `md5("minecraft:aquifer_lava")`.
@@ -128,7 +129,8 @@ mod salts {
     /// `md5("minecraft:spaghetti_roughness")`.
     pub const SPAGHETTI_ROUGHNESS: (u64, u64) = (0x7aed57fd_327d6591, 0xd495a359_3e4d67bd);
     /// `md5("minecraft:spaghetti_roughness_modulator")`.
-    pub const SPAGHETTI_ROUGHNESS_MODULATOR: (u64, u64) = (0xe19387d2_ceaf4eaa, 0xcacdcd34_e1bc2003);
+    pub const SPAGHETTI_ROUGHNESS_MODULATOR: (u64, u64) =
+        (0xe19387d2_ceaf4eaa, 0xcacdcd34_e1bc2003);
     /// `md5("minecraft:surface")`.
     pub const SURFACE: (u64, u64) = (0x4b3097bb_e1a7e1ac, 0xf4956157_1ec10de8);
     /// `md5("minecraft:surface_secondary")`.
@@ -317,9 +319,9 @@ impl Density {
             | Density::Interpolated(_)
             | Density::YClampedGradient { .. } => true,
             Density::Noise { y_scale, .. } => *y_scale != 0.0,
-            Density::ShiftedNoise { y_scale, shift_y, .. } => {
-                *y_scale != 0.0 || shift_y.depends_on_y()
-            }
+            Density::ShiftedNoise {
+                y_scale, shift_y, ..
+            } => *y_scale != 0.0 || shift_y.depends_on_y(),
             Density::Shift { .. } => false,
             Density::Add(a, b)
             | Density::Mul(a, b)
@@ -394,102 +396,39 @@ pub struct TerrainDensity {
 
 type Cache = HashMap<String, Density>;
 
-fn data(name: &str) -> &'static str {
-    match name {
-        "noise_settings" => include_str!("../../data/noise_settings_overworld.json"),
-        "base_3d_noise" => include_str!("../../data/density_function/overworld/base_3d_noise.json"),
-        "continents" => include_str!("../../data/density_function/overworld/continents.json"),
-        "depth" => include_str!("../../data/density_function/overworld/depth.json"),
-        "erosion" => include_str!("../../data/density_function/overworld/erosion.json"),
-        "factor" => include_str!("../../data/density_function/overworld/factor.json"),
-        "jaggedness" => include_str!("../../data/density_function/overworld/jaggedness.json"),
-        "offset" => include_str!("../../data/density_function/overworld/offset.json"),
-        "ridges" => include_str!("../../data/density_function/overworld/ridges.json"),
-        "ridges_folded" => include_str!("../../data/density_function/overworld/ridges_folded.json"),
-        "sloped_cheese" => include_str!("../../data/density_function/overworld/sloped_cheese.json"),
-        "shift_x" => include_str!("../../data/density_function/shift_x.json"),
-        "shift_z" => include_str!("../../data/density_function/shift_z.json"),
-        "noise/cave_entrance" => include_str!("../../data/noise/cave_entrance.json"),
-        "noise/noodle" => include_str!("../../data/noise/noodle.json"),
-        "noise/noodle_thickness" => include_str!("../../data/noise/noodle_thickness.json"),
-        "noise/pillar" => include_str!("../../data/noise/pillar.json"),
-        "noise/spaghetti_2d" => include_str!("../../data/noise/spaghetti_2d.json"),
-        "noise/spaghetti_roughness" => include_str!("../../data/noise/spaghetti_roughness.json"),
-        "noise/temperature" => include_str!("../../data/noise/temperature.json"),
-        "noise/vegetation" => include_str!("../../data/noise/vegetation.json"),
-        "noise/aquifer_barrier" => include_str!("../../data/noise/aquifer_barrier.json"),
-        "noise/aquifer_fluid_level_floodedness" => include_str!("../../data/noise/aquifer_fluid_level_floodedness.json"),
-        "noise/ore_gap" => include_str!("../../data/noise/ore_gap.json"),
-        "noise/ore_vein_a" => include_str!("../../data/noise/ore_vein_a.json"),
-        "noise/ore_vein_b" => include_str!("../../data/noise/ore_vein_b.json"),
-        "noise/spaghetti_2d_modulator" => include_str!("../../data/noise/spaghetti_2d_modulator.json"),
-        "noise/spaghetti_2d_thickness" => include_str!("../../data/noise/spaghetti_2d_thickness.json"),
-        "noise/spaghetti_roughness_modulator" => include_str!("../../data/noise/spaghetti_roughness_modulator.json"),
-        "noise/surface_swamp" => include_str!("../../data/noise/surface_swamp.json"),
-        "noise/aquifer_fluid_level_spread" => include_str!("../../data/noise/aquifer_fluid_level_spread.json"),
-        "noise/aquifer_lava" => include_str!("../../data/noise/aquifer_lava.json"),
-        "noise/badlands_pillar" => include_str!("../../data/noise/badlands_pillar.json"),
-        "noise/badlands_pillar_roof" => include_str!("../../data/noise/badlands_pillar_roof.json"),
-        "noise/badlands_surface" => include_str!("../../data/noise/badlands_surface.json"),
-        "noise/calcite" => include_str!("../../data/noise/calcite.json"),
-        "noise/clay_bands_offset" => include_str!("../../data/noise/clay_bands_offset.json"),
-        "noise/continentalness_large" => include_str!("../../data/noise/continentalness_large.json"),
-        "noise/erosion_large" => include_str!("../../data/noise/erosion_large.json"),
-        "noise/gravel" => include_str!("../../data/noise/gravel.json"),
-        "noise/gravel_layer" => include_str!("../../data/noise/gravel_layer.json"),
-        "noise/ice" => include_str!("../../data/noise/ice.json"),
-        "noise/iceberg_pillar" => include_str!("../../data/noise/iceberg_pillar.json"),
-        "noise/iceberg_pillar_roof" => include_str!("../../data/noise/iceberg_pillar_roof.json"),
-        "noise/iceberg_surface" => include_str!("../../data/noise/iceberg_surface.json"),
-        "noise/nether_state_selector" => include_str!("../../data/noise/nether_state_selector.json"),
-        "noise/nether_wart" => include_str!("../../data/noise/nether_wart.json"),
-        "noise/netherrack" => include_str!("../../data/noise/netherrack.json"),
-        "noise/noodle_ridge_a" => include_str!("../../data/noise/noodle_ridge_a.json"),
-        "noise/noodle_ridge_b" => include_str!("../../data/noise/noodle_ridge_b.json"),
-        "noise/ore_veininess" => include_str!("../../data/noise/ore_veininess.json"),
-        "noise/packed_ice" => include_str!("../../data/noise/packed_ice.json"),
-        "noise/patch" => include_str!("../../data/noise/patch.json"),
-        "noise/pillar_rareness" => include_str!("../../data/noise/pillar_rareness.json"),
-        "noise/pillar_thickness" => include_str!("../../data/noise/pillar_thickness.json"),
-        "noise/powder_snow" => include_str!("../../data/noise/powder_snow.json"),
-        "noise/soul_sand_layer" => include_str!("../../data/noise/soul_sand_layer.json"),
-        "noise/spaghetti_2d_elevation" => include_str!("../../data/noise/spaghetti_2d_elevation.json"),
-        "noise/spaghetti_3d_1" => include_str!("../../data/noise/spaghetti_3d_1.json"),
-        "noise/spaghetti_3d_2" => include_str!("../../data/noise/spaghetti_3d_2.json"),
-        "noise/spaghetti_3d_rarity" => include_str!("../../data/noise/spaghetti_3d_rarity.json"),
-        "noise/spaghetti_3d_thickness" => include_str!("../../data/noise/spaghetti_3d_thickness.json"),
-        "noise/temperature_large" => include_str!("../../data/noise/temperature_large.json"),
-        "noise/vegetation_large" => include_str!("../../data/noise/vegetation_large.json"),
-        "noise/offset" => include_str!("../../data/noise/offset.json"),
-        "noise/cave_layer" => include_str!("../../data/noise/cave_layer.json"),
-        "caves/entrances" => include_str!("../../data/density_function/overworld/caves/entrances.json"),
-        "caves/noodle" => include_str!("../../data/density_function/overworld/caves/noodle.json"),
-        "caves/pillars" => include_str!("../../data/density_function/overworld/caves/pillars.json"),
-        "caves/spaghetti_2d" => {
-            include_str!("../../data/density_function/overworld/caves/spaghetti_2d.json")
-        }
-        "caves/spaghetti_2d_thickness_modulator" => {
-            include_str!(
-                "../../data/density_function/overworld/caves/spaghetti_2d_thickness_modulator.json"
-            )
-        }
-        "caves/spaghetti_roughness_function" => {
-            include_str!(
-                "../../data/density_function/overworld/caves/spaghetti_roughness_function.json"
-            )
-        }
-        "final_density" => {
-            include_str!("../../data/density_function/overworld/final_density.json")
-        }
-        "noise/continentalness" => include_str!("../../data/noise/continentalness.json"),
-        "noise/erosion" => include_str!("../../data/noise/erosion.json"),
-        "noise/ridge" => include_str!("../../data/noise/ridge.json"),
-        "noise/jagged" => include_str!("../../data/noise/jagged.json"),
-        "noise/surface" => include_str!("../../data/noise/surface.json"),
-        "noise/surface_secondary" => include_str!("../../data/noise/surface_secondary.json"),
-        "noise/cave_cheese" => include_str!("../../data/noise/cave_cheese.json"),
-        other => panic!("unknown worldgen data file: {other}"),
+/// Local-only vanilla worldgen data directory.
+///
+/// These JSON files come from Mojang's `server.jar`; they are **not**
+/// distributed with the repository. Generate them locally with
+/// `python tools/fetch_vanilla_data.py` or point this variable elsewhere.
+fn data_dir() -> std::path::PathBuf {
+    std::env::var_os("POCKETMINE_WORLDGEN_DATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data"))
+}
+
+fn data(name: &str) -> String {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap().get(name) {
+        return cached.clone();
     }
+    let relative = if name == "noise_settings" {
+        "noise_settings_overworld.json".to_string()
+    } else if name.starts_with("noise/") {
+        format!("{name}.json")
+    } else {
+        format!("density_function/overworld/{name}.json")
+    };
+    let path = data_dir().join(relative);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "no se pudo leer {}: {err}. Ejecutá `python tools/fetch_vanilla_data.py`; los datos de worldgen de Mojang no se distribuyen con el repositorio.",
+            path.display()
+        )
+    });
+    cache.lock().unwrap().insert(name.to_string(), text.clone());
+    text
 }
 
 fn salt_for(name: &str) -> (u64, u64) {
@@ -558,10 +497,12 @@ fn salt_for(name: &str) -> (u64, u64) {
     }
 }
 
-fn noise_parameters(name: &str) -> &'static str {
+fn noise_parameters(name: &str) -> String {
     match name {
         "minecraft:aquifer_barrier" => data("noise/aquifer_barrier"),
-        "minecraft:aquifer_fluid_level_floodedness" => data("noise/aquifer_fluid_level_floodedness"),
+        "minecraft:aquifer_fluid_level_floodedness" => {
+            data("noise/aquifer_fluid_level_floodedness")
+        }
         "minecraft:aquifer_fluid_level_spread" => data("noise/aquifer_fluid_level_spread"),
         "minecraft:aquifer_lava" => data("noise/aquifer_lava"),
         "minecraft:badlands_pillar" => data("noise/badlands_pillar"),
@@ -668,8 +609,7 @@ impl TerrainDensity {
             next_cache_2d_id: 0,
             next_cache_once_id: 0,
         };
-        let root_value: Value =
-            serde_json::from_str(data(root.data_path())).expect("valid json");
+        let root_value: Value = serde_json::from_str(&data(root.data_path())).expect("valid json");
         let root_node = builder.build(&root_value);
         let mut extra = HashMap::new();
         for name in [
@@ -713,9 +653,7 @@ impl TerrainDensity {
         let z0 = zi.div_euclid(4) * 4;
         let y0 = WORLD_BOTTOM + (yi - WORLD_BOTTOM).div_euclid(8) * 8;
         let (x1, y1, z1) = (x0 + 4, y0 + 8, z0 + 4);
-        let corner = |cx: i32, cy: i32, cz: i32| {
-            self.eval(node, cx as f64, cy as f64, cz as f64)
-        };
+        let corner = |cx: i32, cy: i32, cz: i32| self.eval(node, cx as f64, cy as f64, cz as f64);
         let tx = (x - x0 as f64) / 4.0;
         let ty = (y - y0 as f64) / 8.0;
         let tz = (z - z0 as f64) / 4.0;
@@ -791,11 +729,7 @@ impl TerrainDensity {
                 let sx = self.eval(shift_x, x, y, z);
                 let sy = self.eval(shift_y, x, y, z);
                 let sz = self.eval(shift_z, x, y, z);
-                self.samplers[*noise].sample(
-                    x * xz_scale + sx,
-                    y * y_scale + sy,
-                    z * xz_scale + sz,
-                )
+                self.samplers[*noise].sample(x * xz_scale + sx, y * y_scale + sy, z * xz_scale + sz)
             }
             Density::Add(a, b) => self.eval(a, x, y, z) + self.eval(b, x, y, z),
             Density::Mul(a, b) => self.eval(a, x, y, z) * self.eval(b, x, y, z),
@@ -1088,7 +1022,7 @@ impl Builder {
             return *index;
         }
         let parameters: Value =
-            serde_json::from_str(noise_parameters(name)).expect("valid noise json");
+            serde_json::from_str(&noise_parameters(name)).expect("valid noise json");
         let amplitudes: Vec<f64> = if let Some(arr) = parameters["amplitudes"].as_array() {
             arr.iter().map(|v| v.as_f64().expect("amplitude")).collect()
         } else if let Some(arr) = parameters["amplitude_modifiers"].as_array() {
@@ -1379,7 +1313,10 @@ impl Builder {
         let mut points = Vec::new();
         for point in value["points"].as_array().expect("points") {
             let location = point["location"].as_f64().expect("location");
-            let derivative = point.get("derivative").and_then(|d| d.as_f64()).unwrap_or(0.0);
+            let derivative = point
+                .get("derivative")
+                .and_then(|d| d.as_f64())
+                .unwrap_or(0.0);
             let value_node = &point["value"];
             let spline_value = if value_node.get("coordinate").is_some() {
                 SplineValue::Spline(Box::new(self.spline(value_node, value)))
@@ -1392,10 +1329,7 @@ impl Builder {
                 derivative,
             });
         }
-        Spline {
-            coordinate,
-            points,
-        }
+        Spline { coordinate, points }
     }
 
     fn reference(&mut self, name: &str) -> Density {
@@ -1415,7 +1349,7 @@ impl Builder {
                 .unwrap_or_else(|| panic!("unsupported density function reference: {name}")),
         };
         let value: Value =
-            serde_json::from_str(data(file)).unwrap_or_else(|_| panic!("missing data for {name}"));
+            serde_json::from_str(&data(file)).unwrap_or_else(|_| panic!("missing data for {name}"));
         let mut node = self.build(&value);
         if !node.depends_on_y() && !matches!(node, Density::Cache2D { .. }) {
             let id = self.next_cache_2d_id;
@@ -1432,7 +1366,8 @@ impl Builder {
 
 /// Cached terrain graph for one seed, built on first use.
 pub fn terrain(seed: u64) -> &'static TerrainDensity {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<u64, &'static TerrainDensity>>> = OnceLock::new();
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<u64, &'static TerrainDensity>>> =
+        OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut guard = cache.lock().expect("terrain cache");
     if let Some(terrain) = guard.get(&seed) {
