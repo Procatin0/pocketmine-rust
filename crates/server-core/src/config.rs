@@ -33,6 +33,9 @@ pub struct ServerConfig {
     pub default_world_generator_settings: String,
     pub gamemode: i32,
     pub difficulty: i32,
+    /// `pvp`: when false, players cannot damage each other (mobs stay
+    /// attackable). PM's `Server::getProperty("pvp")`.
+    pub pvp: bool,
     pub force_game_mode: bool,
     pub hardcore: bool,
     pub view_distance: i32,
@@ -89,6 +92,7 @@ impl Default for ServerConfig {
             default_world_generator_settings: String::new(),
             gamemode: 0,
             difficulty: 1,
+            pvp: true,
             force_game_mode: false,
             hardcore: false,
             view_distance: 16,
@@ -332,6 +336,9 @@ impl ServerConfig {
         }
         if let Some(d) = map.get("difficulty").and_then(|d| d.parse().ok()) {
             self.difficulty = d;
+        }
+        if let Some(pvp) = map.get("pvp") {
+            self.pvp = parse_bool(pvp);
         }
         if let Some(vd) = map.get("view-distance").and_then(|v| v.parse().ok()) {
             self.view_distance = vd;

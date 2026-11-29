@@ -537,6 +537,11 @@ pub struct PlayerSession {
     pub max_health: f32,
     /// Set between death and the client's respawn request.
     pub is_dead: bool,
+    /// Display name of the last entity that damaged this player, used by the
+    /// death message (`PlayerDeathEvent::deriveMessage()`).
+    pub last_damage_by: Option<String>,
+    /// `EntityDamageEvent` cause of the last damage taken.
+    pub last_damage_cause: i32,
     /// Server-side inventory (36 main slots plus armor, offhand and cursor).
     pub inventory: PlayerInventory,
     /// Currently opened dynamic container (crafting table, anvil, ...).
@@ -678,6 +683,8 @@ impl PlayerSession {
             health: 20.0,
             max_health: 20.0,
             is_dead: false,
+            last_damage_by: None,
+            last_damage_cause: php_plugin_bridge::events::CAUSE_CUSTOM,
             inventory: PlayerInventory::new(),
             open_container: None,
             crafting_table: crate::crafting::CraftingTableInventory::new(),
@@ -3301,18 +3308,32 @@ impl PlayerSession {
         }
         let held = self.inventory.held_item();
         let base_damage = crate::survival::weapon_attack_damage(&held);
+        // `Player::isCriticalHit()` is evaluated before the hit: +50% final
+        // damage (`EntityDamageByEntityEvent::MODIFIER_CRITICAL`).
+        let critical = self.is_critical_hit();
         let Some(target) = self.world.entity_by_runtime(data.actor_runtime_id) else {
             if data.actor_runtime_id != self.entity_runtime_id {
+                // PM resolves player targets through the same reach check as
+                // world entities; the position is validated when the queued
+                // hit is applied (the session owns it, not the world).
+                let damage = if critical {
+                    base_damage * 1.5
+                } else {
+                    base_damage
+                };
                 self.survival
                     .pending_player_attacks
-                    .push((data.actor_runtime_id, base_damage));
+                    .push((data.actor_runtime_id, damage));
                 self.damage_held_weapon();
                 self.add_exhaustion(0.1);
             }
             return;
         };
+        if !self.can_reach_entity(target.position) {
+            return;
+        }
         let attacker = self.player_entity_json();
-        let Some(damage) = self.fire_damage_event(
+        let Some(mut damage) = self.fire_damage_event(
             crate::plugin_host::entity_json(&target),
             CAUSE_ENTITY_ATTACK,
             base_damage,
@@ -3321,6 +3342,9 @@ impl PlayerSession {
         ) else {
             return;
         };
+        if critical {
+            damage *= 1.5;
+        }
         if damage <= 0.0 {
             return;
         }
@@ -4994,9 +5018,9 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         damage: f32,
         cause: i32,
         damager: Option<serde_json::Value>,
-    ) {
+    ) -> bool {
         if damage <= 0.0 || self.is_dead || self.gamemode == 1 || self.gamemode == 3 {
-            return;
+            return false;
         }
         if self.survival.hurt_ticks > 0
             && !matches!(
@@ -5004,15 +5028,23 @@ fn block_state_for_item(name: &str) -> Option<u32> {
                 php_plugin_bridge::events::CAUSE_VOID | php_plugin_bridge::events::CAUSE_SUICIDE
             )
         {
-            return;
+            return false;
         }
+        // `Living::setLastDamageCause()`: the most recent event owns the death
+        // message, so environmental damage clears any previous killer.
+        self.last_damage_cause = cause;
+        self.last_damage_by = damager
+            .as_ref()
+            .and_then(|d| d.get("name_tag"))
+            .and_then(|name| name.as_str())
+            .map(str::to_string);
         let Some(base_damage) =
             self.fire_damage_event(self.player_entity_json(), cause, damage, damager, None)
         else {
-            return;
+            return false;
         };
         if base_damage <= 0.0 {
-            return;
+            return false;
         }
         let reduced = crate::survival::apply_armor_damage_reduction(
             base_damage,
@@ -5020,7 +5052,7 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             cause,
         );
         if reduced <= 0.0 {
-            return;
+            return false;
         }
         if crate::survival::damage_worn_armor(
             self.inventory.armor_slots_mut(),
@@ -5038,7 +5070,7 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         self.health = (self.health - reduced).clamp(0.0, self.max_health);
         if self.health <= 0.0 {
             self.kill_player();
-            return;
+            return true;
         }
         self.pending_outgoing
             .push(OutgoingPacket::RawWire(set_health_wire(self.health)));
@@ -5051,28 +5083,56 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             self.entity_runtime_id,
             EVENT_HURT,
         )));
+        true
     }
 
-    /// Kills the player: health drops to zero, the death animation plays and
-    /// the client is told to look for a spawn (0x2D state 0), like BDS does.
+    /// Kills the player: drops inventory and XP, broadcasts the death
+    /// message, plays the death animation and tells the client to look for a
+    /// spawn (0x2D state 0), like `Player::onDeath()` does.
     pub fn kill_player(&mut self) {
-        // `PlayerDeathEvent` (simplified bridge payload: player + message).
-        // Only fired when a plugin listens, so death-message broadcasting
-        // stays opt-in (see EVENT_TRIGGERS.md).
-        if self
-            .plugins
-            .as_ref()
-            .map(|plugins| plugins.has_listeners("PlayerDeathEvent"))
-            .unwrap_or(false)
-        {
-            let mut event = PlayerDeathEvent::new(
-                self.player_context(),
-                format!("{} died", self.username),
-            );
-            self.fire_event(&mut event);
-            if !event.death_message.is_empty() {
-                self.pending_broadcasts.push(event.death_message);
-            }
+        if self.is_dead {
+            return;
+        }
+        // `PlayerDeathEvent` (simplified bridge payload: player + message),
+        // always fired like PM; an empty message suppresses the broadcast.
+        let mut event = PlayerDeathEvent::new(self.player_context(), self.death_message());
+        self.fire_event(&mut event);
+        let message = event.death_message.clone();
+
+        // `Player::onDeath()` -> `dropEverything()`: every player-owned stack is
+        // dropped where the player died, then the windows are cleared.
+        let death_position = self.position;
+        for item in self.inventory.clear_contents() {
+            self.world.spawn_item(death_position, item, None, "");
+        }
+        for (window_id, items) in [
+            (WINDOW_ID_INVENTORY, self.inventory.contents()),
+            (WINDOW_ID_ARMOR, self.inventory.armor_slots().to_vec()),
+            (
+                crate::inventory::WINDOW_ID_OFFHAND,
+                vec![self.inventory.offhand_item()],
+            ),
+            (
+                crate::inventory::WINDOW_ID_CURSOR,
+                vec![ItemStack::empty()],
+            ),
+        ] {
+            self.pending_outgoing
+                .push(OutgoingPacket::RawWire(crate::packets_wire::inventory_content_wire(
+                    window_id, &items,
+                )));
+        }
+
+        // `Human::getXpDropAmount()` = min(100, 7 * level), split into orbs.
+        let xp_drop = (7 * self.xp_level).clamp(0, 100);
+        for size in crate::survival::experience_orb_sizes(xp_drop) {
+            self.world.spawn_experience_orb(death_position, size);
+        }
+        self.xp_level = 0;
+        self.xp_progress = 0.0;
+
+        if !message.is_empty() {
+            self.pending_broadcasts.push(message);
         }
         self.health = 0.0;
         self.is_dead = true;
@@ -5091,6 +5151,48 @@ fn block_state_for_item(name: &str) -> Option<u32> {
                 self.position_tuple(),
                 RespawnPacket::SEARCHING_FOR_SPAWN,
                 self.entity_runtime_id,
+            )));
+    }
+
+    /// Vanilla death message for the last damage taken
+    /// (`PlayerDeathEvent::deriveMessage()`, English locale).
+    fn death_message(&self) -> String {
+        death_message_for(&self.username, self.last_damage_cause, self.last_damage_by.as_deref())
+    }
+
+    /// `Player::attackEntity()` critical condition: falling and neither
+    /// sprinting, flying nor underwater (`Player.php:2018`).
+    fn is_critical_hit(&self) -> bool {
+        self.fall_distance > 0.0
+            && !self.is_sprinting
+            && !self.is_flying
+            && !self.is_swimming
+    }
+
+    /// `Player::canInteract($entity->getLocation(), MAX_REACH_DISTANCE_ENTITY_INTERACTION)`:
+    /// the eye-to-target distance must fit in 8 blocks.
+    fn can_reach_entity(&self, position: Vector3f) -> bool {
+        can_reach_position(self.eye_position(), position)
+    }
+
+    /// `Living::knockBack()` against a player: the server does not own player
+    /// motion, so the impulse is pushed as `SetActorMotionPacket` and the
+    /// client integrates it. `force` defaults to 0.4 and the vertical
+    /// component is capped at it, like PM.
+    pub fn knock_back_from(&mut self, source: (f32, f32, f32), force: f32) {
+        let dx = self.position.x - source.0;
+        let dz = self.position.z - source.2;
+        let length = (dx * dx + dz * dz).sqrt();
+        let (nx, nz) = if length > 1e-4 {
+            (dx / length, dz / length)
+        } else {
+            (0.0, 1.0)
+        };
+        let velocity = Vector3f::new(nx * force, force.min(0.4), nz * force);
+        self.pending_outgoing
+            .push(OutgoingPacket::RawWire(crate::packets_wire::set_actor_motion_wire(
+                self.entity_runtime_id,
+                velocity,
             )));
     }
 
@@ -5751,6 +5853,12 @@ pub struct SessionManager {
     default_view_distance: i32,
     max_players: std::sync::atomic::AtomicI32,
     allow_cheats: RwLock<bool>,
+    /// `pvp` server property: `false` blocks player-vs-player damage while
+    /// leaving mobs attackable.
+    pvp: RwLock<bool>,
+    /// Java-player death messages queued while the session map is locked;
+    /// drained once per tick through `broadcast_text()`.
+    virtual_death_messages: Mutex<Vec<String>>,
     access: Arc<crate::access::AccessList>,
     stop_requested: std::sync::atomic::AtomicBool,
     auto_save: std::sync::atomic::AtomicBool,
@@ -5898,6 +6006,8 @@ impl SessionManager {
             default_view_distance,
             max_players: std::sync::atomic::AtomicI32::new(1000),
             allow_cheats: RwLock::new(true),
+            pvp: RwLock::new(true),
+            virtual_death_messages: Mutex::new(Vec::new()),
             access: Arc::new(crate::access::AccessList::new()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             auto_save: std::sync::atomic::AtomicBool::new(true),
@@ -5958,6 +6068,61 @@ impl SessionManager {
     /// `allow-cheats` read by the Java chat router to build command sources.
     pub fn allow_cheats(&self) -> bool {
         *self.allow_cheats.read()
+    }
+
+    /// `pvp` server property (`Server::getProperty("pvp", true)`).
+    pub fn set_pvp(&self, pvp: bool) {
+        *self.pvp.write() = pvp;
+    }
+
+    /// Whether players may damage each other.
+    pub fn pvp(&self) -> bool {
+        *self.pvp.read()
+    }
+
+    /// Applies damage to a Java (virtual) player and, when it kills them,
+    /// drops inventory and XP like `Player::onDeath()` and queues the death
+    /// message. The message is broadcast later because the callers may hold
+    /// the session map lock while dealing damage.
+    fn apply_virtual_damage(
+        &self,
+        vp: &mut crate::virtual_player::VirtualPlayerState,
+        raw_damage: f32,
+        cause: i32,
+        killer: Option<&str>,
+    ) -> f32 {
+        if let Some(killer) = killer {
+            vp.last_damage_by = Some(killer.to_string());
+        } else if !matches!(
+            cause,
+            php_plugin_bridge::events::CAUSE_ENTITY_ATTACK
+                | php_plugin_bridge::events::CAUSE_PROJECTILE
+                | php_plugin_bridge::events::CAUSE_ENTITY_EXPLOSION
+        ) {
+            // Environmental damage owns the death message, like
+            // `Living::setLastDamageCause()`.
+            vp.last_damage_by = None;
+        }
+        let applied = vp.apply_damage(raw_damage, cause);
+        if applied > 0.0 && vp.is_dead {
+            let position = Vector3f::new(vp.x as f32, vp.y as f32, vp.z as f32);
+            for item in vp.inventory.clear_contents() {
+                self.world.spawn_item(position, item, None, "");
+            }
+            let xp_drop = (7 * vp.xp_level).clamp(0, 100);
+            for size in crate::survival::experience_orb_sizes(xp_drop) {
+                self.world.spawn_experience_orb(position, size);
+            }
+            vp.xp_level = 0;
+            vp.xp_progress = 0.0;
+            vp.bump_player_inv();
+            if let Some(mut ctx) = self.registry.get(&vp.name) {
+                vp.sync_vitals_into_context(&mut ctx);
+            }
+            let message = death_message_for(&vp.name, cause, vp.last_damage_by.as_deref());
+            self.virtual_death_messages.lock().push(message);
+        }
+        applied
     }
 
     /// `max-players` reported by `/list` for sources built outside a session.
@@ -8522,7 +8687,7 @@ impl SessionManager {
         target_actor_runtime: Option<u64>,
     ) -> bool {
         let lower = attacker_name.to_lowercase();
-        let (attacker_pos, base_damage, attacker_snap) = {
+        let (attacker_pos, base_damage, attacker_snap, attacker_json) = {
             let diff = self.world.difficulty();
             let mut states = self.virtual_states.write();
             let Some(vp) = states.get_mut(&lower) else {
@@ -8550,10 +8715,25 @@ impl SessionManager {
                 vp.gamemode,
                 0.1,
             );
+            let attacker_json = serde_json::json!({
+                "unique_id": vp.runtime_id as i64,
+                "runtime_id": vp.runtime_id,
+                "type": "minecraft:player",
+                "x": vp.x,
+                "y": vp.y,
+                "z": vp.z,
+                "yaw": vp.yaw,
+                "pitch": vp.pitch,
+                "name_tag": vp.name,
+                "health": vp.health,
+                "max_health": vp.max_health,
+                "alive": !vp.is_dead,
+            });
             (
                 (vp.x as f32, vp.y as f32, vp.z as f32),
                 base_damage,
                 Some((vp.name.clone(), Self::inventory_snapshot(&vp.inventory))),
+                attacker_json,
             )
         };
         if let Some((pname, snap)) = attacker_snap {
@@ -8561,16 +8741,32 @@ impl SessionManager {
         }
 
         if let Some(target_name) = target_player {
+            // `pvp=false`: players cannot damage other players, mobs stay
+            // attackable.
+            if !self.pvp() {
+                return false;
+            }
             if let Some(session_id) = self.session_id_for(target_name) {
                 let mut map = self.sessions.write();
                 if let Some(target) = map.get_mut(&session_id) {
                     if !target.is_dead && target.joined {
-                        target.damage_player_caused(
+                        let eye = Vector3f::new(
+                            attacker_pos.0,
+                            attacker_pos.1 + EYE_HEIGHT,
+                            attacker_pos.2,
+                        );
+                        if !can_reach_position(eye, target.position) {
+                            return false;
+                        }
+                        let applied = target.damage_player_caused(
                             base_damage,
                             php_plugin_bridge::events::CAUSE_ENTITY_ATTACK,
-                            None,
+                            Some(attacker_json),
                         );
-                        return true;
+                        if applied {
+                            target.knock_back_from(attacker_pos, 0.4);
+                        }
+                        return applied;
                     }
                 }
                 return false;
@@ -8579,9 +8775,11 @@ impl SessionManager {
             if target_lower != lower {
                 let mut states = self.virtual_states.write();
                 if let Some(target_vp) = states.get_mut(&target_lower) {
-                    let applied = target_vp.apply_damage(
+                    let applied = self.apply_virtual_damage(
+                        target_vp,
                         base_damage,
                         php_plugin_bridge::events::CAUSE_ENTITY_ATTACK,
+                        Some(attacker_name),
                     );
                     if applied > 0.0 {
                         let name = target_vp.name.clone();
@@ -8601,7 +8799,11 @@ impl SessionManager {
         }
 
         if let Some(runtime_id) = target_actor_runtime {
-            if self.world.entity_by_runtime(runtime_id).is_none() {
+            let Some(target) = self.world.entity_by_runtime(runtime_id) else {
+                return false;
+            };
+            let eye = Vector3f::new(attacker_pos.0, attacker_pos.1 + EYE_HEIGHT, attacker_pos.2);
+            if !can_reach_position(eye, target.position) {
                 return false;
             }
             let Some((_uid, outcome)) = self.world.damage_entity(runtime_id, base_damage) else {
@@ -8628,7 +8830,12 @@ impl SessionManager {
             let Some(vp) = states.get_mut(&lower) else {
                 return;
             };
-            let applied = vp.apply_damage(damage, php_plugin_bridge::events::CAUSE_FALL);
+            let applied = self.apply_virtual_damage(
+                vp,
+                damage,
+                php_plugin_bridge::events::CAUSE_FALL,
+                None,
+            );
             if applied > 0.0 {
                 crate::survival::consume_exhaustion(
                     &mut vp.survival,
@@ -11514,7 +11721,7 @@ impl SessionManager {
             // Virtual (Java bridge) survival & furnace tick + cross-platform PvP!
             let difficulty = self.world.difficulty();
             let tick_now = self.tick_count.load(std::sync::atomic::Ordering::Relaxed);
-            let mut virtual_pvp_hits: Vec<(u64, f32)> = Vec::new();
+            let mut virtual_pvp_hits: Vec<(u64, String, f32)> = Vec::new();
             {
                 let mut states = self.virtual_states.write();
                 for vp in states.values_mut() {
@@ -11564,7 +11771,7 @@ impl SessionManager {
                         );
                     }
                     for &(dmg, cause) in step.damages_slice() {
-                        vp.apply_damage(dmg, cause);
+                        self.apply_virtual_damage(vp, dmg, cause, None);
                     }
                     if let Some(mut ctx) = self.registry.get(&vp.name) {
                         vp.sync_vitals_into_context(&mut ctx);
@@ -11574,28 +11781,54 @@ impl SessionManager {
             }
 
             // Apply queued PvP hits to Bedrock or Virtual Java targets.
-            for (target_runtime, _attacker_name, _id_bytes, _attacker_pos, base_damage, attacker_json) in pvp_hits {
+            // `pvp=false` blocks player-vs-player damage; mobs are unaffected.
+            let pvp_enabled = self.pvp();
+            for (target_runtime, attacker_name, _id_bytes, attacker_pos, damage, attacker_json) in pvp_hits {
                 let mut hit_bedrock = false;
                 for target in map.values_mut() {
                     if target.entity_runtime_id == target_runtime && !target.is_dead && target.joined {
-                        target.damage_player_caused(
-                            base_damage,
-                            CAUSE_ENTITY_ATTACK,
-                            Some(attacker_json),
-                        );
                         hit_bedrock = true;
+                        if !pvp_enabled {
+                            break;
+                        }
+                        // PM `canInteract(getLocation(), 8)` from the attacker's
+                        // eye; the target position is only known here because
+                        // players are not world entities.
+                        let eye = Vector3f::new(
+                            attacker_pos.0,
+                            attacker_pos.1 + EYE_HEIGHT,
+                            attacker_pos.2,
+                        );
+                        if !can_reach_position(eye, target.position) {
+                            break;
+                        }
+                        if target.damage_player_caused(
+                            damage,
+                            CAUSE_ENTITY_ATTACK,
+                            Some(attacker_json.clone()),
+                        ) {
+                            target.knock_back_from(attacker_pos, 0.4);
+                        }
                         break;
                     }
                 }
-                if !hit_bedrock {
-                    virtual_pvp_hits.push((target_runtime, base_damage));
+                if !hit_bedrock && pvp_enabled {
+                    virtual_pvp_hits.push((target_runtime, attacker_name, damage));
                 }
             }
             if !virtual_pvp_hits.is_empty() {
                 let mut states = self.virtual_states.write();
-                for (target_runtime, base_damage) in virtual_pvp_hits {
+                for (target_runtime, attacker_name, damage) in virtual_pvp_hits {
                     if let Some(vp) = states.values_mut().find(|v| v.runtime_id == target_runtime) {
-                        if vp.apply_damage(base_damage, CAUSE_ENTITY_ATTACK) > 0.0 {
+                        if vp.name.eq_ignore_ascii_case(&attacker_name) {
+                            continue;
+                        }
+                        if self.apply_virtual_damage(
+                            vp,
+                            damage,
+                            CAUSE_ENTITY_ATTACK,
+                            Some(&attacker_name),
+                        ) > 0.0 {
                             if let Some(mut ctx) = self.registry.get(&vp.name) {
                                 vp.sync_vitals_into_context(&mut ctx);
                                 to_upsert.push(ctx);
@@ -11607,6 +11840,13 @@ impl SessionManager {
         }
         for ctx in to_upsert {
             self.registry.upsert(ctx);
+        }
+        // Java-player death messages were queued while the session map was
+        // locked; broadcast them now that it is released.
+        let virtual_death_messages: Vec<String> =
+            std::mem::take(&mut *self.virtual_death_messages.lock());
+        for message in virtual_death_messages {
+            self.broadcast_text(&message);
         }
     }
 
@@ -12706,7 +12946,7 @@ impl SessionManager {
                     {
                         continue;
                     }
-                    vp.apply_damage(hit.damage, CAUSE_PROJECTILE);
+                    self.apply_virtual_damage(vp, hit.damage, CAUSE_PROJECTILE, None);
                     struck = true;
                     break;
                 }
@@ -12810,7 +13050,7 @@ impl SessionManager {
                     continue;
                 }
                 let damage = (1.0 - distance / radius) * 14.0;
-                if damage > 0.0 && vp.apply_damage(damage, cause) > 0.0 {
+                if damage > 0.0 && self.apply_virtual_damage(vp, damage, cause, None) > 0.0 {
                     queued += 1;
                 }
             }
@@ -12869,7 +13109,9 @@ impl SessionManager {
                 let distance = distance_sq.sqrt();
                 if distance < 5.0 {
                     let damage = force * ((5.0 - distance) / 5.0).sqrt();
-                    if damage > 0.0 && vp.apply_damage(damage, CAUSE_ENTITY_EXPLOSION) > 0.0 {
+                    if damage > 0.0
+                        && self.apply_virtual_damage(vp, damage, CAUSE_ENTITY_EXPLOSION, None) > 0.0
+                    {
                         queued += 1;
                     }
                 }
@@ -13488,6 +13730,65 @@ fn set_difficulty_wire(difficulty: u32) -> Vec<u8> {
     writer.write_var_u32(SetDifficultyPacket::PACKET_ID);
     SetDifficultyPacket::new(difficulty).encode_payload(&mut writer);
     writer.into_bytes().to_vec()
+}
+
+/// Vanilla death message shared by Bedrock sessions and Java (virtual)
+/// players (`PlayerDeathEvent::deriveMessage()`, English locale).
+fn death_message_for(name: &str, cause: i32, killer: Option<&str>) -> String {
+    let lang = crate::translations::Translator::english();
+    use php_plugin_bridge::events as causes;
+    let key = match cause {
+        causes::CAUSE_ENTITY_ATTACK => {
+            if killer.is_some() {
+                "death.attack.player"
+            } else {
+                "death.attack.generic"
+            }
+        }
+        causes::CAUSE_PROJECTILE => {
+            if killer.is_some() {
+                "death.attack.arrow"
+            } else {
+                "death.attack.generic"
+            }
+        }
+        causes::CAUSE_FALL => "death.attack.fall",
+        causes::CAUSE_VOID => "death.attack.outOfWorld",
+        causes::CAUSE_FIRE => "death.attack.onFire",
+        causes::CAUSE_FIRE_TICK => "death.attack.inFire",
+        causes::CAUSE_LAVA => "death.attack.lava",
+        causes::CAUSE_DROWNING => "death.attack.drown",
+        causes::CAUSE_SUFFOCATION => "death.attack.inWall",
+        causes::CAUSE_CONTACT => "death.attack.cactus",
+        causes::CAUSE_MAGIC => "death.attack.magic",
+        causes::CAUSE_BLOCK_EXPLOSION => "death.attack.explosion",
+        causes::CAUSE_ENTITY_EXPLOSION => {
+            if killer.is_some() {
+                "death.attack.explosion.player"
+            } else {
+                "death.attack.explosion"
+            }
+        }
+        _ => "death.attack.generic",
+    };
+    match (key, killer) {
+        (
+            "death.attack.player" | "death.attack.arrow" | "death.attack.explosion.player",
+            Some(killer),
+        ) => lang.fill(key, &[name, killer]),
+        _ => lang.fill(key, &[name]),
+    }
+    .unwrap_or_else(|| format!("{name} died"))
+}
+
+/// Eye-to-target reach used by the packet handler and the deferred
+/// player-vs-player hit queue: `Player::canInteract()` with
+/// `MAX_REACH_DISTANCE_ENTITY_INTERACTION` (8 blocks).
+fn can_reach_position(eye: Vector3f, position: Vector3f) -> bool {
+    let dx = position.x - eye.x;
+    let dy = position.y - eye.y;
+    let dz = position.z - eye.z;
+    dx * dx + dy * dy + dz * dz <= 8.0 * 8.0
 }
 
 /// SetHealthPacket (0x2A) wire bytes.
@@ -17758,6 +18059,245 @@ mod placement_item_tests {
             assert_eq!(s.air, 0);
             assert_eq!(s.health, 18.0);
         }
+    }
+
+    #[test]
+    fn pvp_toggle_reach_check_and_client_knockback() {
+        use bedrock_protocol::packets::inventory_transaction::{
+            UseItemOnEntityData, ACTION_ATTACK,
+        };
+
+        let manager = SessionManager::new();
+        let _attacker = spawn_survival_test_player(&manager, 1, "Attacker");
+        let defender_runtime = spawn_survival_test_player(&manager, 2, "Defender");
+        let sword = crate::inventory::item_network_id("minecraft:diamond_sword").unwrap();
+        manager.sessions.write().get_mut(&1).unwrap().inventory.set_window_slot(
+            WINDOW_ID_INVENTORY,
+            0,
+            ItemStack::new(sword, 1),
+        );
+
+        let attack = |manager: &SessionManager| {
+            manager.sessions.write().get_mut(&1).unwrap().handle_inventory_transaction(
+                InventoryTransactionPacket {
+                    request_id: 0,
+                    request_changed_slots: None,
+                    actions: vec![],
+                    data: TransactionData::UseItemOnEntity(UseItemOnEntityData {
+                        actor_runtime_id: defender_runtime,
+                        action_type: ACTION_ATTACK,
+                        hotbar_slot: 0,
+                        hand: 0,
+                        item_in_hand: ItemStack::new(sword, 1),
+                        player_position: (2.5, 80.0, 3.5),
+                        click_position: (2.5, 81.0, 3.5),
+                    }),
+                },
+            );
+        };
+
+        // `pvp=false` blocks player-vs-player damage.
+        manager.set_pvp(false);
+        attack(&manager);
+        manager.tick();
+        assert_eq!(
+            manager.sessions.read().get(&2).unwrap().health,
+            20.0,
+            "pvp=false must block player damage"
+        );
+
+        // Re-enabled, but the target is 20 blocks away: outside the 8-block
+        // `MAX_REACH_DISTANCE_ENTITY_INTERACTION`.
+        manager.set_pvp(true);
+        manager.sessions.write().get_mut(&2).unwrap().position =
+            Vector3f::new(22.5, 80.0, 3.5);
+        attack(&manager);
+        manager.tick();
+        assert_eq!(
+            manager.sessions.read().get(&2).unwrap().health,
+            20.0,
+            "hits beyond 8 blocks must be rejected"
+        );
+
+        // In range: damage lands and the client receives the knockback
+        // velocity (SetActorMotionPacket 0x28).
+        manager.sessions.write().get_mut(&2).unwrap().position =
+            Vector3f::new(3.5, 80.0, 3.5);
+        attack(&manager);
+        manager.tick();
+        let sessions = manager.sessions.read();
+        let target = sessions.get(&2).unwrap();
+        assert!(target.health < 20.0, "in-range hit must damage");
+        let knockback = target
+            .pending_outgoing
+            .iter()
+            .find_map(|packet| match packet {
+                OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x28) => Some(bytes),
+                _ => None,
+            })
+            .expect("SetActorMotion knockback packet");
+        // runtime id varint + three little-endian floats.
+        assert!(knockback.len() > 4);
+    }
+
+    #[test]
+    fn critical_hits_add_half_damage_while_falling_only() {
+        use bedrock_protocol::packets::inventory_transaction::{
+            UseItemOnEntityData, ACTION_ATTACK,
+        };
+
+        let manager = SessionManager::new();
+        let _attacker = spawn_survival_test_player(&manager, 1, "Faller");
+        let defender_runtime = spawn_survival_test_player(&manager, 2, "Victim");
+        let sword = crate::inventory::item_network_id("minecraft:diamond_sword").unwrap();
+
+        {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            session.inventory.set_window_slot(
+                WINDOW_ID_INVENTORY,
+                0,
+                ItemStack::new(sword, 1),
+            );
+            // Falling, not sprinting, not on the ground -> critical hit.
+            session.fall_distance = 2.0;
+            session.on_ground = false;
+            session.is_sprinting = false;
+        }
+        let attack = |manager: &SessionManager| {
+            manager.sessions.write().get_mut(&1).unwrap().handle_inventory_transaction(
+                InventoryTransactionPacket {
+                    request_id: 0,
+                    request_changed_slots: None,
+                    actions: vec![],
+                    data: TransactionData::UseItemOnEntity(UseItemOnEntityData {
+                        actor_runtime_id: defender_runtime,
+                        action_type: ACTION_ATTACK,
+                        hotbar_slot: 0,
+                        hand: 0,
+                        item_in_hand: ItemStack::new(sword, 1),
+                        player_position: (2.5, 80.0, 3.5),
+                        click_position: (2.5, 81.0, 3.5),
+                    }),
+                },
+            );
+        };
+        attack(&manager);
+        manager.tick();
+        assert!(
+            (manager.sessions.read().get(&2).unwrap().health - 9.5).abs() < 0.01,
+            "crit multiplies the 7.0 sword hit by 1.5"
+        );
+
+        // Introducing sprint cancels the critical modifier.
+        {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            session.is_sprinting = true;
+            let target = sessions.get_mut(&2).unwrap();
+            target.health = 20.0;
+            target.survival.hurt_ticks = 0;
+        }
+        attack(&manager);
+        manager.tick();
+        assert!(
+            (manager.sessions.read().get(&2).unwrap().health - 13.0).abs() < 0.01,
+            "sprinting disables the crit"
+        );
+    }
+
+    #[test]
+    fn death_drops_inventory_and_xp_and_announces_the_killer() {
+        let manager = SessionManager::new();
+        let _ = spawn_survival_test_player(&manager, 1, "Victim");
+        let diamond = crate::inventory::item_network_id("minecraft:diamond").unwrap();
+        {
+            let mut sessions = manager.sessions.write();
+            let victim = sessions.get_mut(&1).unwrap();
+            victim.inventory.set_window_slot(
+                WINDOW_ID_INVENTORY,
+                0,
+                ItemStack::new(diamond, 3),
+            );
+            victim.xp_level = 2;
+            victim.xp_progress = 0.5;
+            victim.last_damage_by = Some("Knight".to_string());
+            victim.last_damage_cause = CAUSE_ENTITY_ATTACK;
+            victim.kill_player();
+            assert!(victim.is_dead);
+            assert!(victim.inventory.contents().iter().all(ItemStack::is_empty));
+            assert_eq!(victim.xp_level, 0);
+            assert!(victim
+                .pending_broadcasts
+                .iter()
+                .any(|line| line == "Victim was slain by Knight"));
+            assert!(victim
+                .pending_outgoing
+                .iter()
+                .any(|packet| packet.packet_id() == 0x31));
+        }
+
+        let entities = manager.world().entities_snapshot();
+        let dropped: Vec<ItemStack> = entities
+            .iter()
+            .filter_map(|entity| match &entity.kind {
+                crate::entity::EntityKind::Item { item, .. } => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(dropped
+            .iter()
+            .any(|item| item.network_id == diamond && item.count == 3));
+        let orbs: Vec<i32> = entities
+            .iter()
+            .filter_map(|entity| match &entity.kind {
+                crate::entity::EntityKind::ExperienceOrb { value } => Some(*value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(orbs, vec![7, 7], "min(100, 7 * level) split into vanilla orbs");
+    }
+
+    #[test]
+    fn virtual_player_death_drops_loot_and_announces_the_killer() {
+        let manager = SessionManager::new();
+        manager.join_virtual_player("JavaVictim", 1.5, 70.0, 1.5, 0, 20.0);
+        let diamond = crate::inventory::item_network_id("minecraft:diamond").unwrap();
+        {
+            let mut states = manager.virtual_states.write();
+            let victim = states.get_mut("javavictim").unwrap();
+            victim.inventory.set_window_slot(
+                WINDOW_ID_INVENTORY,
+                0,
+                ItemStack::new(diamond, 2),
+            );
+            victim.xp_level = 1;
+            let applied =
+                manager.apply_virtual_damage(victim, 40.0, CAUSE_ENTITY_ATTACK, Some("Knight"));
+            assert!(applied > 0.0);
+            assert!(victim.is_dead);
+            assert!(victim.inventory.contents().iter().all(ItemStack::is_empty));
+            assert_eq!(victim.xp_level, 0);
+        }
+        let entities = manager.world().entities_snapshot();
+        assert!(entities.iter().any(|entity| matches!(
+            &entity.kind,
+            crate::entity::EntityKind::Item { item, .. }
+                if item.network_id == diamond && item.count == 2
+        )));
+        assert_eq!(
+            entities
+                .iter()
+                .filter(|entity| matches!(entity.kind, crate::entity::EntityKind::ExperienceOrb { .. }))
+                .count(),
+            1,
+            "7 * level 1 XP drops as one orb"
+        );
+        assert!(manager
+            .virtual_death_messages
+            .lock()
+            .iter()
+            .any(|line| line == "JavaVictim was slain by Knight"));
     }
 }
 

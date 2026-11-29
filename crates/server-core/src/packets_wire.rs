@@ -66,6 +66,18 @@ pub fn container_close_wire(window_id: u8, container_type: u8, server_initiated:
     writer.into_bytes().to_vec()
 }
 
+/// `SetActorMotionPacket` (0x28): pushes the velocity the client integrates
+/// on its next movement tick. `Living::knockBack()` needs it because attack
+/// transactions never carry a direction.
+pub fn set_actor_motion_wire(actor_runtime_id: u64, velocity: bedrock_protocol::types::Vector3f) -> Vec<u8> {
+    use bedrock_protocol::packets::set_actor_motion::SetActorMotionPacket;
+
+    let mut writer = Writer::new();
+    writer.write_var_u32(SetActorMotionPacket::PACKET_ID);
+    SetActorMotionPacket::new(actor_runtime_id, velocity).encode_payload(&mut writer);
+    writer.into_bytes().to_vec()
+}
+
 /// `ContainerSetDataPacket` (0x33): integer property update for open furnace
 /// or brewing-stand screens.
 pub fn container_set_data_wire(window_id: u8, property: i32, value: i32) -> Vec<u8> {

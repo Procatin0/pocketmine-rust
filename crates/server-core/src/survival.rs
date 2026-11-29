@@ -553,6 +553,26 @@ pub fn total_xp_points(level: i32, progress: f32) -> i32 {
     base.saturating_add(in_level).max(0)
 }
 
+/// `ExperienceOrb::ORB_SPLIT_SIZES`, biggest first (`ExperienceOrb.php:50`).
+pub const ORB_SPLIT_SIZES: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
+
+/// `ExperienceOrb::splitIntoOrbSizes($amount)`: greedy split into vanilla
+/// orb sizes, used by `World::dropExperience()` on player death.
+pub fn experience_orb_sizes(amount: i32) -> Vec<i32> {
+    let mut remaining = amount.max(0);
+    let mut sizes = Vec::new();
+    while remaining > 0 {
+        let size = ORB_SPLIT_SIZES
+            .iter()
+            .copied()
+            .find(|&split| remaining >= split)
+            .unwrap_or(1);
+        sizes.push(size);
+        remaining -= size;
+    }
+    sizes
+}
+
 /// Shared exhaustion drain (`saturation` first, then `food`). Returns `true` if `food` or `saturation` changed.
 pub fn consume_exhaustion(
     survival: &mut PlayerSurvivalState,

@@ -112,6 +112,9 @@ pub struct VirtualPlayerState {
     pub gamemode: i32,
     pub is_flying: bool,
     pub is_dead: bool,
+    /// Name of the player credited with the last hit, used by the death
+    /// message (`Living::getLastDamageCause()`).
+    pub last_damage_by: Option<String>,
     pub health: f32,
     pub max_health: f32,
     pub food: f32,
@@ -164,6 +167,7 @@ impl VirtualPlayerState {
             gamemode,
             is_flying: false,
             is_dead: false,
+            last_damage_by: None,
             health: hp,
             max_health,
             food: 20.0,

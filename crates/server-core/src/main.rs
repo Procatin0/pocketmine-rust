@@ -204,6 +204,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     session_manager.set_allow_cheats(config.allow_cheats);
     session_manager.set_max_players(config.max_players);
     session_manager.set_auto_save_enabled(config.auto_save);
+    session_manager.set_pvp(config.pvp);
     // PM `Server::__construct` has no "Loaded N operators" line; ops are
     // loaded silently from `ops.txt`.
     let ops = load_ops(Path::new("ops.txt"));
@@ -214,6 +215,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = session_manager
         .world_state()
         .load_from(Path::new("world.json"));
+    // `difficulty` from `server.properties` wins over the saved snapshot,
+    // like PM applying the server property when the world loads.
+    session_manager.world().set_difficulty(config.difficulty);
     // Persisted scoreboard objectives (`scoreboard.json`, global +
     // per-player); missing file = no objectives, like `world.json`.
     let restored_scoreboards = session_manager.load_scoreboards();

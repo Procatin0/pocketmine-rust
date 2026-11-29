@@ -474,6 +474,30 @@ impl PlayerInventory {
             .cloned()
             .unwrap_or_else(ItemStack::empty)
     }
+
+    /// Empties every player-owned window and returns the removed stacks.
+    ///
+    /// `Player::onDeath()` drops the main inventory, armor and off-hand
+    /// (`Human::getDrops()`), then clears them; the cursor and crafting grids
+    /// are evacuated too so no stack survives death on the server.
+    pub fn clear_contents(&mut self) -> Vec<ItemStack> {
+        let mut dropped = Vec::new();
+        for slot in self
+            .slots
+            .iter_mut()
+            .chain(self.armor.iter_mut())
+            .chain(self.offhand.iter_mut())
+            .chain(self.cursor.iter_mut())
+            .chain(self.craft_small.iter_mut())
+            .chain(self.craft_big.iter_mut())
+            .chain(self.anvil.iter_mut())
+        {
+            if !slot.is_empty() {
+                dropped.push(std::mem::replace(slot, ItemStack::empty()));
+            }
+        }
+        dropped
+    }
 }
 
 /// Armor slots (head, chest, legs, feet), port of PocketMine

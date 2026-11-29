@@ -38,6 +38,7 @@ pub mod take_item_actor;
 pub mod add_player;
 pub mod player_list;
 pub mod set_actor_data;
+pub mod set_actor_motion;
 pub mod container_open;
 pub mod container_close;
 pub mod container_set_data;
@@ -107,6 +108,7 @@ pub use player_list::{
 pub use set_actor_data::{
     MetadataEntry, MetadataValue, PropertySyncData, SetActorDataPacket,
 };
+pub use set_actor_motion::SetActorMotionPacket;
 pub use container_open::ContainerOpenPacket;
 pub use container_close::ContainerClosePacket;
 pub use container_set_data::ContainerSetDataPacket;
