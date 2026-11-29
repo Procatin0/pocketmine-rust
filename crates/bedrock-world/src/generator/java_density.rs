@@ -423,7 +423,14 @@ fn data(name: &str) -> String {
     } else if name.starts_with("noise/") {
         format!("{name}.json")
     } else {
-        format!("density_function/overworld/{name}.json")
+        // La mayoría de las density functions viven bajo `overworld/`, pero
+        // `shift_x`/`shift_z`/`y`/`zero` están en la raíz del directorio.
+        let nested = format!("density_function/overworld/{name}.json");
+        if data_dir().join(&nested).is_file() {
+            nested
+        } else {
+            format!("density_function/{name}.json")
+        }
     };
     let path = data_dir().join(relative);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|err| {
