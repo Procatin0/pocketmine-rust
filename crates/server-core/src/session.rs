@@ -5160,13 +5160,25 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         death_message_for(&self.username, self.last_damage_cause, self.last_damage_by.as_deref())
     }
 
-    /// `Player::attackEntity()` critical condition: falling and neither
-    /// sprinting, flying nor underwater (`Player.php:2018`).
+    /// `Entity::isUnderwater()`: the eye block is water (PM checks the fluid
+    /// height too; at eye level inside the block is close enough).
+    fn is_underwater(&self) -> bool {
+        let eye = self.eye_position();
+        matches!(
+            bedrock_world::block_states::state_name(self.world.block_at(
+                eye.x.floor() as i32,
+                eye.y.floor() as i32,
+                eye.z.floor() as i32,
+            )),
+            Some("water" | "flowing_water")
+        )
+    }
+
+    /// Bedrock critical hit: falling, not flying and not in water. Unlike
+    /// Java/PMMP (`Player.php:2018`), sprinting does not cancel the crit in
+    /// Bedrock: it can happen together with a sprint-knockback attack.
     fn is_critical_hit(&self) -> bool {
-        self.fall_distance > 0.0
-            && !self.is_sprinting
-            && !self.is_flying
-            && !self.is_swimming
+        self.fall_distance > 0.0 && !self.is_flying && !self.is_underwater()
     }
 
     /// `Player::canInteract($entity->getLocation(), MAX_REACH_DISTANCE_ENTITY_INTERACTION)`:
@@ -13784,6 +13796,11 @@ fn death_message_for(name: &str, cause: i32, killer: Option<&str>) -> String {
 /// Eye-to-target reach used by the packet handler and the deferred
 /// player-vs-player hit queue: `Player::canInteract()` with
 /// `MAX_REACH_DISTANCE_ENTITY_INTERACTION` (8 blocks).
+///
+/// PM uses 8 as a lag/anti-cheat *tolerance*, not as vanilla reach: Bedrock
+/// survival entity reach is about 2.9 blocks
+/// (minecraft.wiki/w/Interaction_range). Keeping it matches PM, but a
+/// modified client can hit at roughly 2.7x the vanilla distance.
 fn can_reach_position(eye: Vector3f, position: Vector3f) -> bool {
     let dx = position.x - eye.x;
     let dy = position.y - eye.y;
@@ -17988,7 +18005,7 @@ mod placement_item_tests {
             assert_eq!(knight.inventory.count_item(arrow, None), 0);
             assert_eq!(knight.inventory.held_item().meta, 1);
 
-            // Attack player 2 with diamond sword (7.0 raw damage).
+            // Attack player 2 with diamond sword (8.0 raw damage).
             knight.handle_inventory_transaction(InventoryTransactionPacket {
                 request_id: 0,
                 request_changed_slots: None,
@@ -18006,13 +18023,13 @@ mod placement_item_tests {
             assert_eq!(knight.inventory.held_item().meta, 1);
         }
 
-        // Flush PvP hit -> diamond chestplate (8 def = 32% reduction) turns 7.0 into 4.76.
+        // Flush PvP hit -> diamond chestplate (8 def = 32% reduction) turns 8.0 into 5.44.
         manager.tick();
         {
             let sessions = manager.sessions.read();
             let target = sessions.get(&2).unwrap();
-            assert!((target.health - 15.24).abs() < 0.05, "hp={}", target.health);
-            assert_eq!(target.inventory.armor_slots()[1].meta, 1);
+            assert!((target.health - 14.56).abs() < 0.05, "hp={}", target.health);
+            assert_eq!(target.inventory.armor_slots()[1].meta, 2);
             assert_eq!(target.survival.hurt_ticks, 10);
         }
 
@@ -18040,7 +18057,7 @@ mod placement_item_tests {
         {
             let sessions = manager.sessions.read();
             let target = sessions.get(&2).unwrap();
-            assert!((target.health - 15.24).abs() < 0.05, "iframe blocked second hit");
+            assert!((target.health - 14.56).abs() < 0.05, "iframe blocked second hit");
         }
 
         // Underwater drowning deals 2.0 drowning damage once air reaches 0 and timer expires.
@@ -18141,7 +18158,7 @@ mod placement_item_tests {
     }
 
     #[test]
-    fn critical_hits_add_half_damage_while_falling_only() {
+    fn critical_hits_add_half_damage_while_falling_even_sprinting() {
         use bedrock_protocol::packets::inventory_transaction::{
             UseItemOnEntityData, ACTION_ATTACK,
         };
@@ -18159,7 +18176,7 @@ mod placement_item_tests {
                 0,
                 ItemStack::new(sword, 1),
             );
-            // Falling, not sprinting, not on the ground -> critical hit.
+            // Falling and not on the ground -> critical hit.
             session.fall_distance = 2.0;
             session.on_ground = false;
             session.is_sprinting = false;
@@ -18185,11 +18202,11 @@ mod placement_item_tests {
         attack(&manager);
         manager.tick();
         assert!(
-            (manager.sessions.read().get(&2).unwrap().health - 9.5).abs() < 0.01,
-            "crit multiplies the 7.0 sword hit by 1.5"
+            (manager.sessions.read().get(&2).unwrap().health - 8.0).abs() < 0.01,
+            "crit multiplies the 8.0 sword hit by 1.5"
         );
 
-        // Introducing sprint cancels the critical modifier.
+        // Bedrock allows crits together with sprint-knockback attacks.
         {
             let mut sessions = manager.sessions.write();
             let session = sessions.get_mut(&1).unwrap();
@@ -18201,8 +18218,26 @@ mod placement_item_tests {
         attack(&manager);
         manager.tick();
         assert!(
-            (manager.sessions.read().get(&2).unwrap().health - 13.0).abs() < 0.01,
-            "sprinting disables the crit"
+            (manager.sessions.read().get(&2).unwrap().health - 8.0).abs() < 0.01,
+            "sprinting still crits in Bedrock"
+        );
+
+        // On the ground there is no critical modifier.
+        {
+            let mut sessions = manager.sessions.write();
+            let session = sessions.get_mut(&1).unwrap();
+            session.fall_distance = 0.0;
+            session.on_ground = true;
+            session.is_sprinting = false;
+            let target = sessions.get_mut(&2).unwrap();
+            target.health = 20.0;
+            target.survival.hurt_ticks = 0;
+        }
+        attack(&manager);
+        manager.tick();
+        assert!(
+            (manager.sessions.read().get(&2).unwrap().health - 12.0).abs() < 0.01,
+            "no crit without falling"
         );
     }
 

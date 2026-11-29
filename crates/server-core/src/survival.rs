@@ -436,28 +436,40 @@ pub fn weapon_attack_damage(tool_item: &ItemStack) -> f32 {
         return 1.0;
     };
     let name = raw.strip_prefix("minecraft:").unwrap_or(raw);
+    // Bedrock tiers: wood/gold 5, stone/copper 6, iron 7, diamond 8,
+    // netherite 9. Swords use the tier, axes -1, pickaxes -2, shovels -3
+    // (`Sword::getAttackPoints()`, `Axe.php`, `Pickaxe.php`, `Shovel.php`
+    // and `ToolTier`). Bedrock hits 1 higher than Java because it has no
+    // attack cooldown. Hoe and mace values come from the Bedrock melee table.
     match name {
-        "wooden_sword" | "golden_sword" => 4.0,
-        "stone_sword" => 5.0,
-        "iron_sword" => 6.0,
-        "diamond_sword" => 7.0,
-        "netherite_sword" => 8.0,
-        "wooden_axe" | "golden_axe" => 3.0,
-        "stone_axe" => 4.0,
-        "iron_axe" => 5.0,
-        "diamond_axe" => 6.0,
-        "netherite_axe" => 7.0,
-        "wooden_pickaxe" | "golden_pickaxe" => 2.0,
-        "stone_pickaxe" => 3.0,
-        "iron_pickaxe" => 4.0,
-        "diamond_pickaxe" => 5.0,
-        "netherite_pickaxe" => 6.0,
-        "wooden_shovel" | "golden_shovel" => 1.5,
-        "stone_shovel" => 2.0,
-        "iron_shovel" => 3.0,
-        "diamond_shovel" => 4.0,
-        "netherite_shovel" => 5.0,
-        "trident" => 8.0,
+        "wooden_sword" | "golden_sword" => 5.0,
+        "stone_sword" | "copper_sword" => 6.0,
+        "iron_sword" => 7.0,
+        "diamond_sword" => 8.0,
+        "netherite_sword" => 9.0,
+        "wooden_axe" | "golden_axe" => 4.0,
+        "stone_axe" | "copper_axe" => 5.0,
+        "iron_axe" => 6.0,
+        "diamond_axe" => 7.0,
+        "netherite_axe" => 8.0,
+        "wooden_pickaxe" | "golden_pickaxe" => 3.0,
+        "stone_pickaxe" | "copper_pickaxe" => 4.0,
+        "iron_pickaxe" => 5.0,
+        "diamond_pickaxe" => 6.0,
+        "netherite_pickaxe" => 7.0,
+        "wooden_shovel" | "golden_shovel" => 2.0,
+        "stone_shovel" | "copper_shovel" => 3.0,
+        "iron_shovel" => 4.0,
+        "diamond_shovel" => 5.0,
+        "netherite_shovel" => 6.0,
+        // Bedrock hoes are real weapons (3..7), unlike Java/PMMP (1).
+        "wooden_hoe" | "golden_hoe" => 3.0,
+        "stone_hoe" | "copper_hoe" => 4.0,
+        "iron_hoe" => 5.0,
+        "diamond_hoe" => 6.0,
+        "netherite_hoe" => 7.0,
+        "trident" => 9.0,
+        "mace" => 6.0,
         _ => 1.0,
     }
 }
@@ -1031,6 +1043,56 @@ mod tests {
         assert_eq!(pick.meta, max - 1);
         assert!(damage_item(&mut pick, 1));
         assert!(pick.is_empty());
+    }
+
+    #[test]
+    fn weapon_attack_damage_matches_bedrock_tool_tiers() {
+        // PM `ToolTier` base attack points and the per-tool offsets.
+        let cases = [
+            ("wooden_sword", 5.0),
+            ("golden_sword", 5.0),
+            ("stone_sword", 6.0),
+            ("copper_sword", 6.0),
+            ("iron_sword", 7.0),
+            ("diamond_sword", 8.0),
+            ("netherite_sword", 9.0),
+            ("wooden_axe", 4.0),
+            ("stone_axe", 5.0),
+            ("copper_axe", 5.0),
+            ("iron_axe", 6.0),
+            ("diamond_axe", 7.0),
+            ("netherite_axe", 8.0),
+            ("wooden_pickaxe", 3.0),
+            ("stone_pickaxe", 4.0),
+            ("iron_pickaxe", 5.0),
+            ("diamond_pickaxe", 6.0),
+            ("netherite_pickaxe", 7.0),
+            ("wooden_shovel", 2.0),
+            ("golden_shovel", 2.0),
+            ("stone_shovel", 3.0),
+            ("iron_shovel", 4.0),
+            ("diamond_shovel", 5.0),
+            ("netherite_shovel", 6.0),
+            ("trident", 9.0),
+            ("mace", 6.0),
+            ("wooden_hoe", 3.0),
+            ("golden_hoe", 3.0),
+            ("stone_hoe", 4.0),
+            ("copper_hoe", 4.0),
+            ("iron_hoe", 5.0),
+            ("diamond_hoe", 6.0),
+            ("netherite_hoe", 7.0),
+        ];
+        for (name, want) in cases {
+            let id = item_network_id(&format!("minecraft:{name}"))
+                .unwrap_or_else(|| panic!("missing item {name}"));
+            assert_eq!(
+                weapon_attack_damage(&ItemStack::new(id, 1)),
+                want,
+                "{name}"
+            );
+        }
+        assert_eq!(weapon_attack_damage(&ItemStack::empty()), 1.0);
     }
 
     #[test]
