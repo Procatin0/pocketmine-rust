@@ -48,4 +48,14 @@ Sin esos datos el servidor Bedrock arranca; sólo fallan el generador Java y el 
 
 La [EULA de Minecraft](https://www.minecraft.net/en-us/eula) permite descargar y usar el juego, pero no redistribuir el juego ni sus archivos modificados. Los JSON de `worldgen`, registros y tags son datos extraídos de `server.jar`; publicarlos en GitHub los distribuye a terceros. El `data/` de Bedrock que sí queda versionado es el conjunto de datos de PocketMine-MP/BDS (blocks states, recetas, capturas), no una extracción del `server.jar` de Java.
 
+## Purga pendiente en GitHub
+
+El `force-push` limpió `main`, pero GitHub puede seguir sirviendo commits viejos por su SHA desde vistas cacheadas aunque ya no estén en ninguna rama. Eso no se arregla con otro `push`: hay que pedirle a GitHub Support que purgue las vistas cacheadas y las referencias de pull requests.
+
+- Portal: <https://support.github.com/contact>
+- Asunto sugerido: `Purge unreachable commits containing Mojang server.jar data`
+- Incluir: URL del repositorio, que se reescribió el historial, y que los blobs son datos del `server.jar` de Mojang (no credenciales).
+
+Mientras el ticket no esté resuelto, el repositorio no debe considerarse completamente libre de esos blobs en el remoto. No hay forks (0 al momento de la limpieza), así que no hay copias de terceros que coordinar.
+
 Minecraft es una marca de Mojang Studios / Microsoft. Este proyecto no está afiliado ni respaldado por Mojang.
