@@ -47,6 +47,7 @@ pub mod creative_content;
 pub mod interact;
 pub mod item_stack_request;
 pub mod item_stack_response;
+pub mod mob_effect;
 pub mod mob_equipment;
 pub mod modal_form;
 pub mod remove_objective;
@@ -127,6 +128,7 @@ pub use item_stack_request::{
 pub use item_stack_response::{
     ItemStackResponseEntry, ItemStackResponsePacket, ItemStackResponseSlot,
 };
+pub use mob_effect::MobEffectPacket;
 pub use mob_equipment::{MobEquipmentPacket, HAND_MAIN, HAND_OFF};
 pub use modal_form::{
     ModalFormRequestPacket, ModalFormResponsePacket, FORM_RESPONSE_NONE,
