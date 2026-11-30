@@ -17,6 +17,7 @@ use bedrock_protocol::{
     SetActorDataPacket, SetPlayerGameTypePacket, SetSpawnPositionPacket, SkinData,
     StartGamePacket, ActorEventPacket, InventoryContentPacket, InventorySlotPacket,
     InventoryTransactionPacket, ItemStack, RemoveObjectivePacket, PlayerActionPacket,
+    BlockPickRequestPacket, ActorPickRequestPacket,
     RespawnPacket, ACTION_RESPAWN,
     SetDifficultyPacket, SetDisplayObjectivePacket, SetHealthPacket,
     ModalFormRequestPacket, ModalFormResponsePacket,
@@ -1469,6 +1470,32 @@ impl PlayerSession {
                     Err(error) => {
                         warn!(
                             "Failed to decode InteractPacket from session {}: {}",
+                            self.session_id, error
+                        );
+                        Ok(Vec::new())
+                    }
+                }
+            }
+            0x22 => {
+                let mut reader = Reader::new(payload);
+                match BlockPickRequestPacket::decode_payload(&mut reader) {
+                    Ok(packet) => Ok(self.handle_block_pick_request(packet)),
+                    Err(error) => {
+                        warn!(
+                            "Failed to decode BlockPickRequestPacket from session {}: {}",
+                            self.session_id, error
+                        );
+                        Ok(Vec::new())
+                    }
+                }
+            }
+            0x23 => {
+                let mut reader = Reader::new(payload);
+                match ActorPickRequestPacket::decode_payload(&mut reader) {
+                    Ok(packet) => Ok(self.handle_actor_pick_request(packet)),
+                    Err(error) => {
+                        warn!(
+                            "Failed to decode ActorPickRequestPacket from session {}: {}",
                             self.session_id, error
                         );
                         Ok(Vec::new())
@@ -5562,6 +5589,136 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             }
             _ => {}
         }
+    }
+
+    /// Handles `BlockPickRequestPacket` (0x22): PM `Player::pickBlock()`.
+    ///
+    /// The packet's `hotbar_slot` is deliberately ignored: PocketMine chooses
+    /// the slot from the inventory contents, exactly like
+    /// `equipOrAddPickedItem()`.
+    pub fn handle_block_pick_request(&mut self, packet: BlockPickRequestPacket) -> Vec<OutgoingPacket> {
+        let (x, y, z) = packet.block_position;
+        let block_id = self.world.block_at(x, y, z);
+        let Some(item) = picked_item_for_block(block_id) else {
+            // Unknown block or a block without an item form: PM returns true
+            // and changes nothing.
+            return Vec::new();
+        };
+        let existing = self.picked_item_slot(&item);
+        self.equip_or_add_picked_item(existing, item)
+    }
+
+    /// Handles `ActorPickRequestPacket` (0x23): PM `Player::pickEntity()`.
+    pub fn handle_actor_pick_request(&mut self, packet: ActorPickRequestPacket) -> Vec<OutgoingPacket> {
+        let Some(entity) = self.world.entity_by_id(packet.actor_unique_id) else {
+            return Vec::new();
+        };
+        let Some(item) = picked_item_for_entity(&entity) else {
+            // Most PM entities inherit `Entity::getPickedItem()`, which is
+            // null; the click is a silent no-op.
+            return Vec::new();
+        };
+        let existing = self.picked_item_slot(&item);
+        self.equip_or_add_picked_item(existing, item)
+    }
+
+    /// PM `Player::equipOrAddPickedItem()`: selects an existing stack, swaps it
+    /// into the hand, or (creative only) creates the item in an empty slot.
+    ///
+    /// With finite resources and no existing stack PM cancels the pick, so the
+    /// inventory is left untouched.
+    fn equip_or_add_picked_item(
+        &mut self,
+        existing: Option<usize>,
+        item: ItemStack,
+    ) -> Vec<OutgoingPacket> {
+        let held = self.inventory.selected_hotbar_slot() as usize;
+        let mut changed: Vec<usize> = Vec::new();
+        let mut select: Option<usize> = None;
+
+        match existing {
+            Some(slot) if slot < crate::inventory::HOTBAR_SIZE => {
+                // Already in the hotbar: just hold it.
+                select = Some(slot);
+            }
+            Some(slot) => {
+                // Existing stack outside the hotbar: swap it into the hand.
+                self.inventory.swap_inventory_slots(held, slot);
+                changed.extend([held, slot]);
+            }
+            None if self.gamemode == 1 => {
+                // Creative: `firstEmpty()` over the 36 main slots.
+                let first_empty = self
+                    .inventory
+                    .slots()
+                    .iter()
+                    .position(ItemStack::is_empty);
+                match first_empty {
+                    None => {
+                        // Full inventory: replace the held stack, as
+                        // `setItemInHand()` does.
+                        self.inventory.set_window_slot(
+                            WINDOW_ID_INVENTORY,
+                            held as u32,
+                            item,
+                        );
+                        changed.push(held);
+                    }
+                    Some(slot) if slot < crate::inventory::HOTBAR_SIZE => {
+                        self.inventory.set_window_slot(
+                            WINDOW_ID_INVENTORY,
+                            slot as u32,
+                            item,
+                        );
+                        changed.push(slot);
+                        select = Some(slot);
+                    }
+                    Some(slot) => {
+                        // Swap the held stack with the empty storage slot, then
+                        // put the picked item in the hand.
+                        self.inventory.swap_inventory_slots(held, slot);
+                        self.inventory.set_window_slot(
+                            WINDOW_ID_INVENTORY,
+                            held as u32,
+                            item,
+                        );
+                        changed.extend([held, slot]);
+                    }
+                }
+            }
+            None => return Vec::new(),
+        }
+
+        if let Some(slot) = select {
+            self.inventory.set_selected_hotbar_slot(slot as u8);
+        }
+
+        let mut out = Vec::new();
+        for slot in changed {
+            if let Some(stack) = self
+                .inventory
+                .window_slot(WINDOW_ID_INVENTORY, slot as u32)
+            {
+                out.push(OutgoingPacket::RawWire(inventory_slot_wire(
+                    WINDOW_ID_INVENTORY,
+                    slot as u32,
+                    stack,
+                )));
+            }
+        }
+        out.push(OutgoingPacket::RawWire(self.mob_equipment_wire()));
+        out
+    }
+
+    /// PM `Inventory::first()`: first non-empty main-inventory slot with the
+    /// same item id/meta (and NBT when the picked item carries it).
+    fn picked_item_slot(&self, item: &ItemStack) -> Option<usize> {
+        self.inventory.slots().iter().position(|slot| {
+            !slot.is_empty()
+                && slot.network_id == item.network_id
+                && slot.meta == item.meta
+                && (item.nbt.is_empty() || slot.nbt == item.nbt)
+        })
     }
 
     /// Handles `PlayerActionPacket` (0x24). The death screen button sends
@@ -14412,6 +14569,86 @@ fn time_now_for_dump() -> String {
     format!("dump-{secs}")
 }
 
+/// Plain item stack with metadata 0 and no NBT.
+fn picked_item_stack(name: &str) -> Option<ItemStack> {
+    let network_id = crate::inventory::item_network_id(name)?;
+    Some(ItemStack {
+        network_id,
+        count: 1,
+        ..ItemStack::empty()
+    })
+}
+
+/// PM `Block::asItem()` / `getPickedItem()` for the middle-click pick.
+///
+/// `block_id_to_item_id_map.json` also contains states that are not real
+/// items (lit furnaces, farmland, candle cakes, ...). PM normalizes the block
+/// to its default state before converting it, so those need an explicit
+/// target here. When the target is not in the item registry, fall back to the
+/// generic block-to-item map instead of dropping the pick entirely.
+fn picked_item_for_block(block_id: u32) -> Option<ItemStack> {
+    let name = bedrock_world::block_states::state_name(block_id)?;
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    let normalized = match bare {
+        // `Farmland::getPickedItem()` returns dirt.
+        "farmland" => Some("minecraft:dirt"),
+        "lit_furnace" => Some("minecraft:furnace"),
+        "lit_blast_furnace" => Some("minecraft:blast_furnace"),
+        "lit_smoker" => Some("minecraft:smoker"),
+        "lit_redstone_ore" => Some("minecraft:redstone_ore"),
+        "lit_deepslate_redstone_ore" => Some("minecraft:deepslate_redstone_ore"),
+        "lit_redstone_lamp" => Some("minecraft:redstone_lamp"),
+        // `LitPumpkin` extends `CarvedPumpkin`.
+        "lit_pumpkin" => Some("minecraft:carved_pumpkin"),
+        "unlit_redstone_torch" => Some("minecraft:redstone_torch"),
+        "wall_torch" => Some("minecraft:torch"),
+        "unpowered_repeater" | "powered_repeater" => Some("minecraft:repeater"),
+        "unpowered_comparator" | "powered_comparator" => Some("minecraft:comparator"),
+        "redstone_wire" => Some("minecraft:redstone"),
+        "reeds" => Some("minecraft:sugar_cane"),
+        // Default oak form; Bedrock keeps the wood type in a block property
+        // that this port does not expose yet.
+        "standing_sign" | "wall_sign" => Some("minecraft:oak_sign"),
+        // `CakeWithCandle::getPickedItem()` returns a plain cake.
+        other if other == "candle_cake" || other.ends_with("_candle_cake") => {
+            Some("minecraft:cake")
+        }
+        _ => None,
+    };
+
+    if let Some(item) = normalized.and_then(picked_item_stack) {
+        return Some(item);
+    }
+    crate::entity::item_for_block_name(bare)
+}
+
+/// PM `Entity::getPickedItem()` for the entity classes this port simulates.
+///
+/// Only `Zombie`, `Squid`, `Villager`, `FallingBlock` and `PrimedTNT`
+/// override it in PocketMine; every other entity returns null and the pick is
+/// a no-op.
+fn picked_item_for_entity(entity: &crate::entity::Entity) -> Option<ItemStack> {
+    use crate::entity::EntityKind;
+
+    match &entity.kind {
+        EntityKind::FallingBlock { block_id } => picked_item_for_block(*block_id),
+        EntityKind::PrimedTnt { .. } => picked_item_stack("minecraft:tnt"),
+        EntityKind::Mob(mob) => {
+            let bare = mob
+                .type_id
+                .strip_prefix("minecraft:")
+                .unwrap_or(mob.type_id);
+            match bare {
+                "zombie" => picked_item_stack("minecraft:zombie_spawn_egg"),
+                "squid" => picked_item_stack("minecraft:squid_spawn_egg"),
+                "villager" => picked_item_stack("minecraft:villager_spawn_egg"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// InventorySlotPacket (0x32) wire bytes.
 fn inventory_slot_wire(window_id: u32, slot: u32, item: &ItemStack) -> Vec<u8> {
     let mut writer = Writer::new();
@@ -17791,6 +18028,194 @@ mod game_mode_packet_tests {
 
         assert!(out.is_empty());
         assert_eq!(session.gamemode, 0);
+    }
+}
+
+/// `BlockPickRequestPacket` / `ActorPickRequestPacket`: PM `Player::pickBlock()`
+/// and `Player::pickEntity()` plus the inventory slot choice of
+/// `equipOrAddPickedItem()`.
+#[cfg(test)]
+mod pick_request_tests {
+    use super::*;
+
+    const PICKED: (i32, i32, i32) = (2, 64, 0);
+
+    fn add_session(manager: &SessionManager, id: u64, gamemode: i32) -> PlayerSession {
+        let addr: std::net::SocketAddr = "127.0.0.1:19132".parse().unwrap();
+        let mut session = PlayerSession::new(id, addr);
+        session.state = SessionState::InGame;
+        session.joined = true;
+        session.spawned = true;
+        session.gamemode = gamemode;
+        session.position = Vector3f::new(PICKED.0 as f32 + 0.5, PICKED.1 as f32, 0.5);
+        session.world = Arc::clone(manager.world());
+        session
+    }
+
+    fn send_block_pick(
+        manager: &SessionManager,
+        id: u64,
+        position: (i32, i32, i32),
+    ) -> Vec<OutgoingPacket> {
+        let packet = BlockPickRequestPacket::new(position, false, 0);
+        let mut writer = Writer::new();
+        packet.encode_payload(&mut writer);
+        manager
+            .handle_session_packet(id, BlockPickRequestPacket::PACKET_ID, &writer.into_bytes())
+            .expect("block pick")
+    }
+
+    fn send_actor_pick(
+        manager: &SessionManager,
+        id: u64,
+        actor_unique_id: i64,
+    ) -> Vec<OutgoingPacket> {
+        let packet = ActorPickRequestPacket::new(actor_unique_id, 0, false);
+        let mut writer = Writer::new();
+        packet.encode_payload(&mut writer);
+        manager
+            .handle_session_packet(id, ActorPickRequestPacket::PACKET_ID, &writer.into_bytes())
+            .expect("actor pick")
+    }
+
+    fn slot(manager: &SessionManager, id: u64, index: u32) -> ItemStack {
+        manager.sessions.read()[&id]
+            .inventory
+            .window_slot(WINDOW_ID_INVENTORY, index)
+            .cloned()
+            .unwrap_or_else(ItemStack::empty)
+    }
+
+    fn item(name: &str, count: u16) -> ItemStack {
+        ItemStack {
+            network_id: crate::inventory::item_network_id(name).expect("item"),
+            count,
+            ..ItemStack::empty()
+        }
+    }
+
+    #[test]
+    fn creative_pick_uses_the_block_item_not_the_raw_state() {
+        let manager = SessionManager::new();
+        manager.add_session(add_session(&manager, 1, 1));
+        let farmland = bedrock_world::block_states::network_id("farmland").unwrap();
+        assert!(manager.world().set_block(PICKED.0, PICKED.1, PICKED.2, farmland));
+
+        let out = send_block_pick(&manager, 1, PICKED);
+
+        let held = slot(&manager, 1, 0);
+        assert_eq!(held.network_id, crate::inventory::item_network_id("minecraft:dirt").unwrap());
+        assert_eq!(held.count, 1);
+        assert!(out.iter().any(|packet| matches!(
+            packet,
+            OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x1F)
+        )));
+        assert!(out.iter().any(|packet| matches!(
+            packet,
+            OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x32)
+        )));
+    }
+
+    #[test]
+    fn an_existing_storage_stack_is_swapped_into_the_hand() {
+        let manager = SessionManager::new();
+        let mut session = add_session(&manager, 1, 0);
+        session.inventory.set_window_slot(
+            WINDOW_ID_INVENTORY,
+            0,
+            item("minecraft:stone", 7),
+        );
+        session.inventory.set_window_slot(
+            WINDOW_ID_INVENTORY,
+            20,
+            item("minecraft:dirt", 3),
+        );
+        manager.add_session(session);
+        let farmland = bedrock_world::block_states::network_id("farmland").unwrap();
+        assert!(manager.world().set_block(PICKED.0, PICKED.1, PICKED.2, farmland));
+
+        let _ = send_block_pick(&manager, 1, PICKED);
+
+        assert_eq!(slot(&manager, 1, 0).network_id, crate::inventory::item_network_id("minecraft:dirt").unwrap());
+        assert_eq!(slot(&manager, 1, 0).count, 3);
+        assert_eq!(slot(&manager, 1, 20).network_id, crate::inventory::item_network_id("minecraft:stone").unwrap());
+        assert_eq!(slot(&manager, 1, 20).count, 7);
+    }
+
+    #[test]
+    fn survival_without_an_existing_stack_cancels_the_pick() {
+        let manager = SessionManager::new();
+        manager.add_session(add_session(&manager, 1, 0));
+        let farmland = bedrock_world::block_states::network_id("farmland").unwrap();
+        assert!(manager.world().set_block(PICKED.0, PICKED.1, PICKED.2, farmland));
+
+        let out = send_block_pick(&manager, 1, PICKED);
+
+        assert!(out.is_empty(), "PM cancels a finite-resource pick with no slot");
+        assert!(manager.sessions.read()[&1].inventory.is_empty());
+    }
+
+    #[test]
+    fn survival_selects_an_existing_hotbar_stack() {
+        let manager = SessionManager::new();
+        let mut session = add_session(&manager, 1, 0);
+        session.inventory.set_window_slot(
+            WINDOW_ID_INVENTORY,
+            0,
+            item("minecraft:stone", 1),
+        );
+        session.inventory.set_window_slot(
+            WINDOW_ID_INVENTORY,
+            4,
+            item("minecraft:dirt", 2),
+        );
+        manager.add_session(session);
+        let farmland = bedrock_world::block_states::network_id("farmland").unwrap();
+        assert!(manager.world().set_block(PICKED.0, PICKED.1, PICKED.2, farmland));
+
+        let _ = send_block_pick(&manager, 1, PICKED);
+
+        assert_eq!(manager.sessions.read()[&1].inventory.selected_hotbar_slot(), 4);
+        assert_eq!(slot(&manager, 1, 0).count, 1);
+        assert_eq!(slot(&manager, 1, 4).count, 2);
+    }
+
+    #[test]
+    fn zombie_pick_gives_its_spawn_egg() {
+        let manager = SessionManager::new();
+        manager.add_session(add_session(&manager, 1, 1));
+        let zombie = manager
+            .world()
+            .spawn_mob(
+                "minecraft:zombie",
+                Vector3f::new(PICKED.0 as f32 + 0.5, PICKED.1 as f32, 0.5),
+            )
+            .expect("zombie");
+
+        let _ = send_actor_pick(&manager, 1, zombie);
+
+        assert_eq!(
+            slot(&manager, 1, 0).network_id,
+            crate::inventory::item_network_id("minecraft:zombie_spawn_egg").unwrap()
+        );
+    }
+
+    #[test]
+    fn an_entity_without_a_picked_item_is_a_noop() {
+        let manager = SessionManager::new();
+        manager.add_session(add_session(&manager, 1, 1));
+        let cow = manager
+            .world()
+            .spawn_mob(
+                "minecraft:cow",
+                Vector3f::new(PICKED.0 as f32 + 0.5, PICKED.1 as f32, 0.5),
+            )
+            .expect("cow");
+
+        let out = send_actor_pick(&manager, 1, cow);
+
+        assert!(out.is_empty());
+        assert!(manager.sessions.read()[&1].inventory.is_empty());
     }
 }
 
