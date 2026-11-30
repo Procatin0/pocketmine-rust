@@ -3053,11 +3053,18 @@ final class VanillaBlocks
      */
     public static function getAll(): array
     {
+        self::preloadAll();
         $all = [];
         foreach (self::BLOCK_NAMES as $key => $blockName) {
             $all[$key] = self::get($key);
         }
         return $all;
+    }
+
+    /** Precarga los ids de todos los bloques vanilla en una sola host call. */
+    public static function preloadAll(): void
+    {
+        Block::preloadStateIds(array_values(self::BLOCK_NAMES));
     }
 
     // ------------------------------------------------------------------------
@@ -4428,14 +4435,60 @@ final class VanillaBlocks
             return self::fromStateId($stateId, $worldName, $x, $y, $z);
         }
 
+        /** @var array<string, int|null> Id de estado por nombre completo (null = desconocido). */
+        private static array $stateIdCache = [];
+
+        /**
+         * Precarga en una sola host call los ids de estado de una lista de
+         * bloques. `VanillaItems`/`VanillaBlocks` construyen cientos de
+         * prototipos seguidos; resolverlos de uno en uno cruzaba el puente
+         * PHP/Rust ~800 veces y dominaba el arranque de los plugins.
+         *
+         * @param string[] $names
+         */
+        public static function preloadStateIds(array $names): void
+        {
+            if (!class_exists(Bridge::class) || !Bridge::isActive()) {
+                return;
+            }
+            $missing = [];
+            foreach ($names as $name) {
+                if (!is_string($name) || $name === '') {
+                    continue;
+                }
+                $full = str_contains($name, ':') ? $name : 'minecraft:' . $name;
+                if (!array_key_exists($full, self::$stateIdCache)) {
+                    $missing[$full] = true;
+                }
+            }
+            if ($missing === []) {
+                return;
+            }
+            $result = Bridge::hostCall('block.network_ids', ['names' => array_keys($missing)]);
+            if (!is_array($result) || !isset($result['ids']) || !is_array($result['ids'])) {
+                return;
+            }
+            foreach ($result['ids'] as $full => $id) {
+                self::$stateIdCache[$full] = $id === null ? null : (int)$id;
+            }
+        }
+
         public static function resolveStateId(string $name): int
         {
             $full = str_contains($name, ':') ? $name : 'minecraft:' . $name;
-            if (class_exists(Bridge::class) && Bridge::isActive()) {
+            if (array_key_exists($full, self::$stateIdCache)) {
+                $cached = self::$stateIdCache[$full];
+                if ($cached !== null) {
+                    return $cached;
+                }
+            } elseif (class_exists(Bridge::class) && Bridge::isActive()) {
                 $result = Bridge::hostCall('block.network_id', ['name' => $full]);
                 if (is_array($result) && isset($result['id'])) {
-                    return (int)$result['id'];
+                    $id = (int)$result['id'];
+                    self::$stateIdCache[$full] = $id;
+                    return $id;
                 }
+                self::$stateIdCache[$full] = null;
             }
             $legacy = BlockFactory::idFromName($full);
             return $legacy === 0 ? self::AIR_STATE_ID : BlockFactory::networkIdOf($legacy);

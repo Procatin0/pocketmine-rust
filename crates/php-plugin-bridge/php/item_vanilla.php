@@ -19,6 +19,9 @@ final class VanillaItems
     {
         if (self::$members !== null) return;
         self::$members = [];
+        // Construir los ~800 items resuelve cientos de bloques (signs,
+        // banners, coral...). Una sola host call evita ~800 round-trips.
+        \pocketmine\block\VanillaBlocks::preloadAll();
         $inputs = new VanillaItemsInputs();
         foreach ($inputs->getAll() as $name => $item) {
             self::$members[mb_strtoupper($name)] = $item;

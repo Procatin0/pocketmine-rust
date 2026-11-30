@@ -180,6 +180,14 @@ $check("Item enchantment level", 3, $swordWithEnchant->getEnchantmentLevel($shar
 // 8. PARSER (StringToItemParser)
 // =========================================================================
 $parser = StringToItemParser::getInstance();
+// Registrar un alias no debe construir el item: PM solo guarda el callback y
+// el reverse map de lookupAliases() se reconstruye bajo demanda.
+$probeCalls = 0;
+$parser->register("__lazy_probe", function () use (&$probeCalls) {
+    $probeCalls++;
+    return VanillaItems::APPLE();
+});
+$check("Parser::register is lazy", 0, $probeCalls);
 $parsedSword = $parser->parse("diamond_sword");
 $check("Parser resolves diamond_sword to Sword", true, $parsedSword instanceof Sword);
 $parsedApple = $parser->parse("apple");

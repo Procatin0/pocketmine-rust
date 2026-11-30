@@ -724,6 +724,27 @@ impl PluginHost for ServerPluginHost {
                 }
                 Ok(json!({ "id": block_id }))
             }
+            // Resolución en lote que usa `Block::preloadStateIds()` antes de
+            // construir los ~830 bloques vanilla. Sin esto cada `fromName()`
+            // cruza el puente PHP/Rust y el arranque de plugins se va a >10 s.
+            //
+            // request:  {"names": ["minecraft:stone", ...]}
+            // response: {"ids": {"minecraft:stone": 1, "minecraft:foo": null}}
+            "block.network_ids" => {
+                let names = params
+                    .get("names")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "missing array parameter 'names'".to_string())?;
+                let mut ids = serde_json::Map::new();
+                for name in names {
+                    let Some(name) = name.as_str() else { continue };
+                    ids.insert(
+                        name.to_string(),
+                        json!(bedrock_world::block_states::network_id(name)),
+                    );
+                }
+                Ok(json!({ "ids": ids }))
+            }
             // ---- Estado de un bloque (PHP `BlockStateSerializer`) ----
             //
             // request:  {"id": <u32>}
@@ -2321,6 +2342,26 @@ mod tests {
             100,
         );
         (host, players)
+    }
+
+    #[test]
+    fn block_network_ids_batches_and_reports_unknown_as_null() {
+        let (host, _players) = test_host();
+        let stone = bedrock_world::block_states::network_id("stone").expect("stone id");
+        let result = host
+            .call(
+                "block.network_ids",
+                &json!({
+                    "names": ["minecraft:stone", "minecraft:definitely_not_a_block"]
+                }),
+            )
+            .expect("block.network_ids");
+        let ids = result["ids"].as_object().expect("ids map");
+        assert_eq!(ids.get("minecraft:stone"), Some(&json!(stone)));
+        assert!(ids
+            .get("minecraft:definitely_not_a_block")
+            .expect("unknown entry")
+            .is_null());
     }
 
     #[test]

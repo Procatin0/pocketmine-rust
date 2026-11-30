@@ -1948,38 +1948,40 @@ namespace pocketmine\item {
 		private array $reverseMap = [];
 
 		private static array $parsing = [];
+		private bool $reverseMapBuilt = false;
 
 		public function register(string $alias, \Closure $callback) : void{
 			parent::register($alias, $callback);
-			try{
-				$item = $callback($alias);
-				if($item instanceof Item && method_exists($item, 'getStateId')){
-					$this->reverseMap[$item->getStateId()][$alias] = true;
-				}
-			}catch(\Throwable){
-			}
+			// PM solo guarda el callback. Evaluarlo aquí obliga a construir
+			// los ~830 bloques vanilla (y sus host calls) al arrancar; el
+			// reverse map se reconstruye bajo demanda en lookupAliases().
+			$this->reverseMapBuilt = false;
 		}
 
 		public function override(string $alias, \Closure $callback) : void{
-			$oldItem = null;
-			try{
-				$oldItem = $this->parse($alias);
-			}catch(\Throwable){
-			}
-			if($oldItem !== null && method_exists($oldItem, 'getStateId')){
-				$oldStateId = $oldItem->getStateId();
-				unset($this->reverseMap[$oldStateId][$alias]);
-				if(isset($this->reverseMap[$oldStateId]) && count($this->reverseMap[$oldStateId]) === 0){
-					unset($this->reverseMap[$oldStateId]);
-				}
-			}
 			parent::override($alias, $callback);
-			try{
-				$newItem = $callback($alias);
-				if($newItem instanceof Item && method_exists($newItem, 'getStateId')){
-					$this->reverseMap[$newItem->getStateId()][$alias] = true;
+			$this->reverseMapBuilt = false;
+		}
+
+		public function registerAlias(string $existing, string $alias) : void{
+			parent::registerAlias($existing, $alias);
+			$this->reverseMapBuilt = false;
+		}
+
+		private function ensureReverseMap() : void{
+			if($this->reverseMapBuilt){
+				return;
+			}
+			$this->reverseMapBuilt = true;
+			$this->reverseMap = [];
+			foreach($this->getKnownAliases() as $alias){
+				try{
+					$item = parent::parse($alias);
+					if($item instanceof Item && method_exists($item, 'getStateId')){
+						$this->reverseMap[$item->getStateId()][$alias] = true;
+					}
+				}catch(\Throwable){
 				}
-			}catch(\Throwable){
 			}
 		}
 
@@ -2036,6 +2038,7 @@ namespace pocketmine\item {
 		 * @phpstan-return list<string>
 		 */
 		public function lookupAliases(Item $item) : array{
+			$this->ensureReverseMap();
 			$aliases = $this->reverseMap[$item->getStateId()] ?? [];
 			return array_keys($aliases);
 		}
