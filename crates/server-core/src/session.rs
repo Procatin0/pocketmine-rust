@@ -5747,23 +5747,23 @@ fn block_state_for_item(name: &str) -> Option<u32> {
     }
 
     /// Handles SetPlayerGameTypePacket (0x3E) from client settings.
+    ///
+    /// PM `InGamePacketHandler::handleSetPlayerGameType()` treats this as a
+    /// client report, never as an authorization: if the requested mode
+    /// differs from the server's, it resends the authoritative gamemode and
+    /// abilities. Accepting the packet made any client able to switch itself
+    /// to creative.
     pub fn handle_set_player_game_type(
         &mut self,
         packet: SetPlayerGameTypePacket,
     ) -> Result<Vec<OutgoingPacket>, SessionError> {
-        self.gamemode = packet.gamemode;
-        if self.gamemode != 1 {
-            self.is_flying = false;
+        if packet.gamemode == self.gamemode {
+            return Ok(Vec::new());
         }
-        let out = vec![
-            OutgoingPacket::SetPlayerGameType(packet),
+        Ok(vec![
+            OutgoingPacket::SetPlayerGameType(SetPlayerGameTypePacket::new(self.gamemode)),
             OutgoingPacket::RawWire(self.create_update_abilities_packet()),
-            OutgoingPacket::Text(TextPacket::raw(format!(
-                "§aGame mode changed to {}",
-                crate::command::gamemode_translatable(self.gamemode)
-            ))),
-        ];
-        Ok(out)
+        ])
     }
 
     /// Handles RequestAbilityPacket (0xB8) such as toggling flight.
@@ -17743,6 +17743,54 @@ mod fall_damage_tests {
         let sounds = session.take_actor_sounds();
         assert_eq!(sounds.len(), 1);
         assert_eq!(sounds[0].sound, LEVEL_SOUND_FALL_BIG);
+    }
+}
+
+/// `SetPlayerGameTypePacket` is a client report, not a permission grant:
+/// PM resends the authoritative mode instead of applying the requested one.
+#[cfg(test)]
+mod game_mode_packet_tests {
+    use super::*;
+
+    fn session() -> PlayerSession {
+        PlayerSession::new(1, "127.0.0.1:19132".parse().expect("addr"))
+    }
+
+    #[test]
+    fn a_client_cannot_switch_itself_to_creative() {
+        let mut session = session();
+        session.gamemode = 0;
+
+        let out = session
+            .handle_set_player_game_type(SetPlayerGameTypePacket::new(1))
+            .expect("handler");
+
+        assert_eq!(session.gamemode, 0, "the client must not mutate the mode");
+        assert_eq!(out.len(), 2, "authoritative mode + abilities");
+        match &out[0] {
+            OutgoingPacket::SetPlayerGameType(packet) => assert_eq!(packet.gamemode, 0),
+            other => panic!("expected SetPlayerGameType, got {other:?}"),
+        }
+        match &out[1] {
+            OutgoingPacket::RawWire(bytes) => {
+                let mut reader = Reader::new(bytes);
+                assert_eq!(reader.read_var_u32().expect("packet id"), 0xBB);
+            }
+            other => panic!("expected UpdateAbilities, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_matching_game_mode_is_a_noop() {
+        let mut session = session();
+        session.gamemode = 0;
+
+        let out = session
+            .handle_set_player_game_type(SetPlayerGameTypePacket::new(0))
+            .expect("handler");
+
+        assert!(out.is_empty());
+        assert_eq!(session.gamemode, 0);
     }
 }
 
