@@ -389,5 +389,44 @@ namespace pocketmine\world\format\io {
         {
             return BlockStateData::current('minecraft:unknown', []);
         }
+
+        /**
+         * Compatibilidad para plugins que arrastran esquemas antiguos.
+         *
+         * El runtime no distribuye los JSON de `block_upgrade_schemas` (son
+         * datos de Mojang), así que no se puede ejecutar la cadena real de
+         * PM. Se devuelve un upgrader identidad: los estados del formato
+         * actual pasan intactos y los legacy se resuelven con el
+         * deserializador normal. Evita que EasyEdit aborte su task cada tick.
+         */
+        public static function getUpgrader(): object
+        {
+            return self::$upgrader ??= new BlockDataUpgraderPassthrough();
+        }
+
+        private static ?object $upgrader = null;
+    }
+
+    /** Upgrader identidad usado cuando no hay esquemas de Mojang disponibles. */
+    final class BlockDataUpgraderPassthrough
+    {
+        public function getBlockStateUpgrader(): object
+        {
+            return new class {
+                public function upgrade(BlockStateData $state): BlockStateData
+                {
+                    return $state;
+                }
+            };
+        }
+
+        public function upgradeBlockStateNbt(\pocketmine\nbt\tag\CompoundTag $tag): BlockStateData
+        {
+            try {
+                return BlockStateData::fromNbt($tag);
+            } catch (\Throwable) {
+                return GlobalBlockStateHandlers::getUnknownBlockStateData();
+            }
+        }
     }
 }

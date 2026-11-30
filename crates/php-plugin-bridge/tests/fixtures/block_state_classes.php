@@ -157,6 +157,17 @@ $check(
     ])
 );
 
+// Upgrader de compatibilidad: sin los JSON de Mojang debe ser identidad,
+// no abortar las tasks de EasyEdit con un método inexistente.
+$upgrader = \pocketmine\world\format\io\GlobalBlockStateHandlers::getUpgrader();
+$current = \pocketmine\data\bedrock\block\BlockStateData::current('minecraft:stone', []);
+$check('upgrader identity', true, $upgrader->getBlockStateUpgrader()->upgrade($current)->equals($current));
+$check(
+    'upgrader nbt',
+    'minecraft:stone',
+    $upgrader->upgradeBlockStateNbt($current->toNbt())->getName()
+);
+
 // Estado desconocido -> UnknownBlock, como en PM.
 $unknown = \pocketmine\world\format\io\GlobalBlockStateHandlers::getDeserializer()->deserialize(\pocketmine\world\format\io\GlobalBlockStateHandlers::getUnknownBlockStateData());
 $check('unknown block class', \pocketmine\block\UnknownBlock::class, get_class($unknown));
