@@ -16,7 +16,8 @@ use bedrock_protocol::{
     ResourcePackClientResponsePacket, ResourcePackStackPacket, ResourcePacksInfoPacket,
     SetActorDataPacket, SetPlayerGameTypePacket, SetSpawnPositionPacket, SkinData,
     StartGamePacket, ActorEventPacket, InventoryContentPacket, InventorySlotPacket,
-    InventoryTransactionPacket, ItemStack, RemoveObjectivePacket, RespawnPacket,
+    InventoryTransactionPacket, ItemStack, RemoveObjectivePacket, PlayerActionPacket,
+    RespawnPacket, ACTION_RESPAWN,
     SetDifficultyPacket, SetDisplayObjectivePacket, SetHealthPacket,
     ModalFormRequestPacket, ModalFormResponsePacket,
     SetScorePacket, SetScoreboardIdentityPacket, SetTitlePacket, TextPacket, TransactionData, TransferPacket, UpdateAbilitiesPacket,
@@ -500,6 +501,10 @@ pub struct PlayerSession {
     /// Sounds this player produced that its **viewers** must hear
     /// (`Entity::broadcastSound()`: fall/landing sounds, self excluded).
     pub pending_actor_sounds: Vec<ActorSound>,
+    /// Actor events this player must broadcast to its viewers (self
+    /// excluded), e.g. the death animation. Keeping them here avoids a
+    /// manager reference inside the session tick.
+    pub pending_viewer_events: Vec<(u64, u8)>,
     /// Actions emitted by plugins while handling the current packet.
     pub pending_actions: Vec<PluginAction>,
     /// `InGamePacketHandler::$lastBlockAttacked` (PM): the block the client
@@ -669,6 +674,7 @@ impl PlayerSession {
             // damage on the first packet.
             on_ground: true,
             pending_actor_sounds: Vec::new(),
+            pending_viewer_events: Vec::new(),
             pending_actions: Vec::new(),
             last_block_attacked: None,
             break_handler: None,
@@ -1463,6 +1469,19 @@ impl PlayerSession {
                     Err(error) => {
                         warn!(
                             "Failed to decode InteractPacket from session {}: {}",
+                            self.session_id, error
+                        );
+                        Ok(Vec::new())
+                    }
+                }
+            }
+            0x24 => {
+                let mut reader = Reader::new(payload);
+                match PlayerActionPacket::decode_payload(&mut reader) {
+                    Ok(packet) => Ok(self.handle_player_action(packet)),
+                    Err(error) => {
+                        warn!(
+                            "Failed to decode PlayerActionPacket from session {}: {}",
                             self.session_id, error
                         );
                         Ok(Vec::new())
@@ -5251,6 +5270,10 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             self.entity_runtime_id,
             EVENT_DEATH_ANIMATION,
         )));
+        // `Living::startDeathAnimation()` -> `broadcastAnimation()`: every
+        // viewer must play the death animation, not just the dying client.
+        self.pending_viewer_events
+            .push((self.entity_runtime_id, EVENT_DEATH_ANIMATION));
         let attributes = self.create_update_attributes_packet();
         self.pending_outgoing
             .push(OutgoingPacket::RawWire(attributes));
@@ -5541,9 +5564,21 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         }
     }
 
-    /// Handles the client's respawn request (0x2D state 2): restores health,
-    /// moves the player to the world spawn and confirms with `READY_TO_SPAWN`.
-    pub fn handle_respawn(&mut self) -> Vec<OutgoingPacket> {
+    /// Handles `PlayerActionPacket` (0x24). The death screen button sends
+    /// `RESPAWN`; PM's `DeathPacketHandler` calls `Player::respawn()` there.
+    pub fn handle_player_action(&mut self, packet: PlayerActionPacket) -> Vec<OutgoingPacket> {
+        if packet.action == ACTION_RESPAWN {
+            self.respawn_player()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `Player::actuallyRespawn()`: restores health and teleports the player.
+    /// The `READY_TO_SPAWN` confirmation is sent by [`Self::handle_respawn`]
+    /// when the client reports `CLIENT_READY_TO_SPAWN`, matching PM's
+    /// `DeathPacketHandler` split.
+    fn respawn_player(&mut self) -> Vec<OutgoingPacket> {
         if !self.is_dead {
             return Vec::new();
         }
@@ -5595,14 +5630,30 @@ fn block_state_for_item(name: &str) -> Option<u32> {
         let mut out = vec![
             OutgoingPacket::RawWire(set_health_wire(self.health)),
             OutgoingPacket::RawWire(self.create_update_attributes_packet()),
-            OutgoingPacket::RawWire(respawn_wire(
-                self.position_tuple(),
-                RespawnPacket::READY_TO_SPAWN,
-                self.entity_runtime_id,
-            )),
         ];
         // The teleport queued the move packet and the chunk refresh.
         out.append(&mut self.pending_outgoing);
+        out
+    }
+
+    /// Handles the client's `CLIENT_READY_TO_SPAWN` (0x2D state 2). If the
+    /// player is still dead (client skipped `PlayerAction::RESPAWN`), revive
+    /// first; either way, confirm with `READY_TO_SPAWN`.
+    pub fn handle_respawn(&mut self) -> Vec<OutgoingPacket> {
+        let mut out = if self.is_dead {
+            self.respawn_player()
+        } else {
+            Vec::new()
+        };
+        if self.is_dead {
+            // `PlayerRespawnEvent` was cancelled: keep the death screen.
+            return out;
+        }
+        out.push(OutgoingPacket::RawWire(respawn_wire(
+            self.position_tuple(),
+            RespawnPacket::READY_TO_SPAWN,
+            self.entity_runtime_id,
+        )));
         out
     }
 
@@ -12945,9 +12996,6 @@ impl SessionManager {
     /// `NetworkBroadcastUtils::broadcastEntityEvent()`.
     fn apply_entity_events(&self) -> usize {
         let events = self.world.take_entity_events();
-        if events.is_empty() {
-            return 0;
-        }
         let mut map = self.sessions.write();
         let mut queued = 0usize;
         for event in events {
@@ -12960,6 +13008,38 @@ impl SessionManager {
             let wire = actor_event_wire(event.runtime_id, event.event_id);
             for viewer_id in viewers {
                 if let Some(viewer) = map.get_mut(&viewer_id) {
+                    viewer
+                        .pending_outgoing
+                        .push(OutgoingPacket::RawWire(wire.clone()));
+                    queued += 1;
+                }
+            }
+        }
+        // Player sessions are not world entities: their animation events are
+        // queued on the player and broadcast here to `Player::$viewers`.
+        let player_events: Vec<(u64, u64, u8)> = map
+            .values_mut()
+            .flat_map(|session| {
+                let source_id = session.session_id;
+                std::mem::take(&mut session.pending_viewer_events)
+                    .into_iter()
+                    .map(move |(runtime_id, event_id)| (source_id, runtime_id, event_id))
+            })
+            .collect();
+        for (source_id, runtime_id, event_id) in player_events {
+            let viewers = map
+                .get(&source_id)
+                .map(|session| session.viewers.clone())
+                .unwrap_or_default();
+            let wire = actor_event_wire(runtime_id, event_id);
+            for viewer_id in viewers {
+                if viewer_id == source_id {
+                    continue;
+                }
+                if let Some(viewer) = map.get_mut(&viewer_id) {
+                    if !viewer.can_see(source_id) {
+                        continue;
+                    }
                     viewer
                         .pending_outgoing
                         .push(OutgoingPacket::RawWire(wire.clone()));
@@ -19067,6 +19147,103 @@ mod placement_item_tests {
             (manager.sessions.read().get(&2).unwrap().health - 12.0).abs() < 0.01,
             "no crit without falling"
         );
+    }
+
+    #[test]
+    fn death_animation_reaches_the_players_viewers() {
+        let manager = SessionManager::new();
+        let victim_runtime = spawn_survival_test_player(&manager, 1, "Victim");
+        spawn_survival_test_player(&manager, 2, "Observer");
+        {
+            let mut sessions = manager.sessions.write();
+            sessions.get_mut(&2).unwrap().pending_outgoing.clear();
+            // The spawn broadcast normally fills both sets; this helper only
+            // registers the sessions, so wire the view relation by hand.
+            sessions.get_mut(&1).unwrap().viewers.insert(2);
+            sessions.get_mut(&2).unwrap().viewers.insert(1);
+            let victim = sessions.get_mut(&1).unwrap();
+            victim.kill_player();
+        }
+        // The manager turns the session queue into the viewers' packets.
+        manager.apply_entity_events();
+        let sessions = manager.sessions.read();
+        let observer = sessions.get(&2).unwrap();
+        let wire = observer
+            .pending_outgoing
+            .iter()
+            .find_map(|packet| match packet {
+                OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x1B) => {
+                    Some(bytes.clone())
+                }
+                _ => None,
+            })
+            .expect("observer receives ActorEventPacket");
+        let mut reader = Reader::new(&wire);
+        assert_eq!(reader.read_var_u32().unwrap(), 0x1B);
+        assert_eq!(reader.read_var_u64().unwrap(), victim_runtime);
+        assert_eq!(reader.read_byte().unwrap(), EVENT_DEATH_ANIMATION);
+    }
+
+    #[test]
+    fn the_death_screen_respawn_action_revives_the_player() {
+        let manager = SessionManager::new();
+        let runtime = spawn_survival_test_player(&manager, 1, "Victim");
+        {
+            let mut sessions = manager.sessions.write();
+            sessions.get_mut(&1).unwrap().kill_player();
+        }
+        let packet = PlayerActionPacket::new(runtime, ACTION_RESPAWN, (0, 0, 0), (0, 0, 0), 0);
+        let mut writer = Writer::new();
+        packet.encode_payload(&mut writer);
+        let out = manager
+            .handle_session_packet(1, PlayerActionPacket::PACKET_ID, &writer.into_bytes())
+            .expect("respawn action");
+        let sessions = manager.sessions.read();
+        let victim = sessions.get(&1).unwrap();
+        assert!(!victim.is_dead, "the respawn action clears the death state");
+        assert_eq!(victim.health, victim.max_health);
+        let has_ready = out.iter().any(|packet| {
+            let OutgoingPacket::RawWire(bytes) = packet else {
+                return false;
+            };
+            if bytes.first() != Some(&0x2D) {
+                return false;
+            }
+            let mut reader = Reader::new(&bytes[1..]);
+            RespawnPacket::decode_payload(&mut reader)
+                .map(|response| response.state == RespawnPacket::READY_TO_SPAWN)
+                .unwrap_or(false)
+        });
+        assert!(
+            !has_ready,
+            "PM waits for CLIENT_READY_TO_SPAWN before confirming"
+        );
+        drop(sessions);
+
+        // The client follows with RespawnPacket::CLIENT_READY_TO_SPAWN (2).
+        let ready = RespawnPacket::new(
+            (0.0, 0.0, 0.0),
+            RespawnPacket::CLIENT_READY_TO_SPAWN,
+            runtime,
+        );
+        let mut writer = Writer::new();
+        ready.encode_payload(&mut writer);
+        let out = manager
+            .handle_session_packet(1, RespawnPacket::PACKET_ID, &writer.into_bytes())
+            .expect("client ready to spawn");
+        let respawn = out
+            .iter()
+            .find_map(|packet| match packet {
+                OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x2D) => {
+                    Some(bytes.clone())
+                }
+                _ => None,
+            })
+            .expect("READY_TO_SPAWN is sent");
+        let mut reader = Reader::new(&respawn);
+        assert_eq!(reader.read_var_u32().unwrap(), 0x2D);
+        let response = RespawnPacket::decode_payload(&mut reader).expect("decode respawn");
+        assert_eq!(response.state, RespawnPacket::READY_TO_SPAWN);
     }
 
     #[test]

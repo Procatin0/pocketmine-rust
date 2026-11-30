@@ -24,6 +24,7 @@ pub mod inventory_slot;
 pub mod inventory_transaction;
 pub mod item_stack;
 pub mod respawn;
+pub mod player_action;
 pub mod set_difficulty;
 pub mod set_health;
 pub mod set_title;
@@ -89,6 +90,7 @@ pub use inventory_transaction::{
 };
 pub use item_stack::ItemStack;
 pub use respawn::RespawnPacket;
+pub use player_action::{PlayerActionPacket, ACTION_RESPAWN};
 pub use set_difficulty::SetDifficultyPacket;
 pub use set_health::SetHealthPacket;
 pub use set_title::SetTitlePacket;
