@@ -243,7 +243,9 @@ impl SkinData {
         let resource_patch = reader.read_string()?;
         let skin_image = Self::read_skin_image(reader)?;
         let anim_count = reader.read_var_u32()?;
-        let mut animations = Vec::with_capacity(anim_count as usize);
+        // Never pre-allocate from an attacker-controlled count: a tiny payload
+        // could otherwise request gigabytes before the loop fails.
+        let mut animations = Vec::new();
         for _ in 0..anim_count {
             let image = Self::read_skin_image(reader)?;
             let anim_type = reader.read_var_u32()?;
@@ -265,7 +267,7 @@ impl SkinData {
         let arm_size = reader.read_byte()?;
         let skin_color = reader.read_u32_le()?;
         let persona_count = reader.read_var_u32()?;
-        let mut persona_pieces = Vec::with_capacity(persona_count as usize);
+        let mut persona_pieces = Vec::new();
         for _ in 0..persona_count {
             let piece_id = reader.read_string()?;
             let piece_type = reader.read_u32_le()?;
@@ -281,7 +283,7 @@ impl SkinData {
             });
         }
         let tint_count = reader.read_var_u32()?;
-        let mut piece_tint_colors = Vec::with_capacity(tint_count as usize);
+        let mut piece_tint_colors = Vec::new();
         for _ in 0..tint_count {
             let piece_type = reader.read_string()?;
             let mut colors = [0u32; 4];

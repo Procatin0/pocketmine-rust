@@ -17,7 +17,7 @@ use bedrock_protocol::{
     SetActorDataPacket, SetPlayerGameTypePacket, SetSpawnPositionPacket, SkinData,
     StartGamePacket, ActorEventPacket, InventoryContentPacket, InventorySlotPacket,
     InventoryTransactionPacket, ItemStack, RemoveObjectivePacket, PlayerActionPacket,
-    BlockPickRequestPacket, ActorPickRequestPacket, EmotePacket,
+    BlockPickRequestPacket, ActorPickRequestPacket, EmotePacket, PlayerSkinPacket,
     RespawnPacket, ACTION_RESPAWN,
     SetDifficultyPacket, SetDisplayObjectivePacket, SetHealthPacket,
     ModalFormRequestPacket, ModalFormResponsePacket,
@@ -440,6 +440,15 @@ pub struct PlayerSession {
     pub ops: Arc<RwLock<HashSet<String>>>,
     /// Bedrock UUID used in AddPlayer / PlayerList.
     pub uuid: [u8; 16],
+    /// Current skin (PM `Human::$skin`). Starts as the placeholder Steve and
+    /// is replaced by a validated `PlayerSkinPacket`.
+    pub skin: SkinData,
+    /// `InGamePacketHandler::$lastRequestedFullSkinId`: suppresses the skin
+    /// echo loop clients cause after receiving a different skin.
+    pub last_skin_full_id: String,
+    /// The skin changed and every online player must receive a
+    /// `PlayerSkinPacket` (`Human::sendSkin()`).
+    pub pending_skin_update: bool,
     /// PLAYER_SPAWN has been sent and doFirstSpawn completed.
     pub spawned: bool,
     /// `NetworkSession::notifyTerrainReady()` has fired: `PLAYER_SPAWN` was
@@ -621,6 +630,7 @@ impl PlayerSession {
     ) -> Self {
         let (px, py, pz) = generator.player_position();
         let world = Arc::new(WorldState::new("world", Arc::clone(&generator)));
+        let uuid = derive_uuid_for_session(session_id, &format!("Player_{}", session_id));
         Self {
             session_id,
             client_addr,
@@ -646,7 +656,10 @@ impl PlayerSession {
             plugins: None,
             registry: None,
             ops: Arc::new(RwLock::new(HashSet::new())),
-            uuid: derive_uuid_for_session(session_id, &format!("Player_{}", session_id)),
+            uuid,
+            skin: SkinData::default_for(&uuid),
+            last_skin_full_id: String::new(),
+            pending_skin_update: false,
             spawned: false,
             terrain_ready: false,
             view_distance_received: false,
@@ -1278,7 +1291,7 @@ impl PlayerSession {
     }
 
     pub fn skin_data(&self) -> SkinData {
-        SkinData::default_for(&self.uuid)
+        self.skin.clone()
     }
 
     pub fn player_list_addition(&self) -> PlayerListEntry {
@@ -1574,6 +1587,19 @@ impl PlayerSession {
                 let mut reader = Reader::new(payload);
                 let packet = RequestAbilityPacket::decode(&mut reader)?;
                 self.handle_request_ability(packet)
+            }
+            0x5D => {
+                let mut reader = Reader::new(payload);
+                match PlayerSkinPacket::decode_payload(&mut reader) {
+                    Ok(packet) => Ok(self.handle_player_skin(packet)),
+                    Err(error) => {
+                        warn!(
+                            "Failed to decode PlayerSkinPacket from session {}: {}",
+                            self.session_id, error
+                        );
+                        Ok(Vec::new())
+                    }
+                }
             }
             0x8A => {
                 let mut reader = Reader::new(payload);
@@ -5610,6 +5636,37 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             }
             _ => {}
         }
+    }
+
+    /// Handles `PlayerSkinPacket` (0x5D): PM `InGamePacketHandler::handlePlayerSkin()`.
+    ///
+    /// The packet UUID is ignored: a client may only change its own skin. The
+    /// skin is validated with PM's `Skin` rules before it replaces the current
+    /// one, then every online player receives the rebroadcast from `flush_skins`.
+    pub fn handle_player_skin(&mut self, packet: PlayerSkinPacket) -> Vec<OutgoingPacket> {
+        if packet.skin.full_skin_id == self.last_skin_full_id {
+            // 1.19.60+ clients echo a different skin back to the server;
+            // accepting it again would create a feedback loop.
+            debug!(
+                "Refused duplicate skin change request from session {}",
+                self.session_id
+            );
+            return Vec::new();
+        }
+        if !valid_player_skin(&packet.skin) {
+            warn!(
+                "Rejected invalid skin from session {} ({} bytes, {}x{})",
+                self.session_id,
+                packet.skin.skin_image.data.len(),
+                packet.skin.skin_image.width,
+                packet.skin.skin_image.height,
+            );
+            return Vec::new();
+        }
+        self.last_skin_full_id = packet.skin.full_skin_id.clone();
+        self.skin = packet.skin;
+        self.pending_skin_update = true;
+        Vec::new()
     }
 
     /// Handles `EmotePacket` (0x8A): PM `Player::emote()`.
@@ -12620,6 +12677,7 @@ impl SessionManager {
             self.apply_falling_block_damage(&landed);
             self.flush_actor_sounds();
         self.flush_emotes();
+        self.flush_skins();
         }
         // `World::actuallyDoTick()` -> `LevelChunk::randomTick()`: grass
         // spread and decay, leaf decay, crop growth, saplings, sugar cane,
@@ -14604,6 +14662,33 @@ impl SessionManager {
         }
     }
 
+    /// `Human::sendSkin()`: every online player receives the new
+    /// `PlayerSkinPacket`, including the owner (PM passes all online players).
+    fn flush_skins(&self) {
+        let mut map = self.sessions.write();
+        let queued: Vec<([u8; 16], SkinData)> = map
+            .values_mut()
+            .filter_map(|session| {
+                if !session.pending_skin_update {
+                    return None;
+                }
+                session.pending_skin_update = false;
+                Some((session.uuid, session.skin.clone()))
+            })
+            .collect();
+
+        for (uuid, skin) in queued {
+            let wire = player_skin_wire(uuid, &skin);
+            for session in map.values_mut() {
+                if session.joined {
+                    session
+                        .pending_outgoing
+                        .push(OutgoingPacket::RawWire(wire.clone()));
+                }
+            }
+        }
+    }
+
     /// `Human::emote()`: rebroadcasts each queued emote to the player's
     /// viewers with values chosen by the server. The sender is excluded (its
     /// own client plays the emote locally).
@@ -14851,6 +14936,42 @@ fn actor_event_wire(runtime_id: u64, event_id: u8) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.write_var_u32(ActorEventPacket::PACKET_ID);
     ActorEventPacket::new(runtime_id, event_id, 0).encode_payload(&mut writer);
+    writer.into_bytes().to_vec()
+}
+
+/// PM `Skin::__construct()` validation plus the `resource_patch` geometry
+/// name check from `LegacySkinAdapter::fromSkinData()`.
+fn valid_player_skin(skin: &SkinData) -> bool {
+    let (width, height) = (skin.skin_image.width, skin.skin_image.height);
+    let len = skin.skin_image.data.len();
+    let valid_image = matches!(
+        (width, height, len),
+        (64, 32, 8192) | (64, 64, 16384) | (128, 128, 65536)
+    );
+    if !valid_image || skin.skin_id.is_empty() {
+        return false;
+    }
+    if !skin.cape_image.data.is_empty() && skin.cape_image.data.len() != 8192 {
+        return false;
+    }
+    if skin.geometry_data.len() > 1_048_576 || skin.resource_patch.len() > 65_535 {
+        return false;
+    }
+    let Ok(patch) = serde_json::from_str::<serde_json::Value>(&skin.resource_patch) else {
+        return false;
+    };
+    patch
+        .get("geometry")
+        .and_then(|geometry| geometry.get("default"))
+        .and_then(|name| name.as_str())
+        .is_some()
+}
+
+/// PlayerSkinPacket (0x5D) wire bytes.
+fn player_skin_wire(uuid: [u8; 16], skin: &SkinData) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_var_u32(PlayerSkinPacket::PACKET_ID);
+    PlayerSkinPacket::new(uuid, skin.clone()).encode_payload(&mut writer);
     writer.into_bytes().to_vec()
 }
 
@@ -18425,6 +18546,108 @@ mod emote_tests {
             .handle_session_packet(1, EmotePacket::PACKET_ID, &emote_payload(&packet))
             .expect("emote");
         manager.flush_emotes();
+        assert!(manager.sessions.read()[&1].pending_outgoing.is_empty());
+    }
+}
+
+/// `PlayerSkinPacket` replaces the player's skin after validation and is
+/// relayed to every online player (PM `Human::sendSkin()`).
+#[cfg(test)]
+mod player_skin_tests {
+    use super::*;
+
+    fn joined_session(manager: &SessionManager, id: u64) -> PlayerSession {
+        let addr: std::net::SocketAddr = "127.0.0.1:19132".parse().unwrap();
+        let mut session = PlayerSession::new(id, addr);
+        session.state = SessionState::InGame;
+        session.joined = true;
+        session.spawned = true;
+        session.world = Arc::clone(manager.world());
+        session
+    }
+
+    fn send_skin(manager: &SessionManager, id: u64, packet: &PlayerSkinPacket) {
+        let mut writer = Writer::new();
+        packet.encode_payload(&mut writer);
+        manager
+            .handle_session_packet(id, PlayerSkinPacket::PACKET_ID, &writer.into_bytes())
+            .expect("skin");
+    }
+
+    fn skin_update(uuid: [u8; 16], id: &str, full_id: &str) -> PlayerSkinPacket {
+        let mut skin = SkinData::default_for(&uuid);
+        skin.skin_id = id.to_string();
+        skin.full_skin_id = full_id.to_string();
+        PlayerSkinPacket::new(uuid, skin)
+    }
+
+    #[test]
+    fn a_valid_skin_is_stored_and_sent_to_every_online_player() {
+        let manager = SessionManager::new();
+        manager.add_session(joined_session(&manager, 1));
+        manager.add_session(joined_session(&manager, 2));
+        let uuid = manager.sessions.read()[&1].uuid;
+
+        let packet = skin_update(uuid, "custom_skin", "full-custom-skin");
+        send_skin(&manager, 1, &packet);
+        manager.flush_skins();
+
+        assert_eq!(manager.sessions.read()[&1].skin.skin_id, "custom_skin");
+        let map = manager.sessions.read();
+        for session_id in [1, 2] {
+            let wire = map[&session_id]
+                .pending_outgoing
+                .iter()
+                .find_map(|packet| match packet {
+                    OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x5D) => {
+                        Some(bytes.clone())
+                    }
+                    _ => None,
+                })
+                .expect("the skin packet reaches every online player");
+            let mut reader = Reader::new(&wire);
+            assert_eq!(
+                reader.read_var_u32().expect("id"),
+                PlayerSkinPacket::PACKET_ID
+            );
+            let received = PlayerSkinPacket::decode_payload(&mut reader).expect("decode");
+            assert_eq!(received.uuid, uuid);
+            assert_eq!(received.skin.skin_id, "custom_skin");
+            assert_eq!(received.new_skin_name, "");
+            assert_eq!(received.old_skin_name, "");
+        }
+    }
+
+    #[test]
+    fn an_invalid_skin_is_rejected_without_changing_the_current_one() {
+        let manager = SessionManager::new();
+        manager.add_session(joined_session(&manager, 1));
+        let uuid = manager.sessions.read()[&1].uuid;
+        let before = manager.sessions.read()[&1].skin.clone();
+        let mut packet = skin_update(uuid, "broken", "broken-id");
+        packet.skin.skin_image = bedrock_protocol::SkinImage::new(64, 32, vec![0u8; 100]);
+
+        send_skin(&manager, 1, &packet);
+        manager.flush_skins();
+
+        let map = manager.sessions.read();
+        assert_eq!(map[&1].skin, before);
+        assert!(map[&1].pending_outgoing.is_empty());
+    }
+
+    #[test]
+    fn the_same_full_skin_id_is_ignored() {
+        let manager = SessionManager::new();
+        manager.add_session(joined_session(&manager, 1));
+        let uuid = manager.sessions.read()[&1].uuid;
+        let packet = skin_update(uuid, "custom_skin", "same-full-id");
+
+        send_skin(&manager, 1, &packet);
+        manager.flush_skins();
+        manager.sessions.write().get_mut(&1).unwrap().pending_outgoing.clear();
+        send_skin(&manager, 1, &packet);
+        manager.flush_skins();
+
         assert!(manager.sessions.read()[&1].pending_outgoing.is_empty());
     }
 }
