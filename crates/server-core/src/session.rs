@@ -17,7 +17,7 @@ use bedrock_protocol::{
     SetActorDataPacket, SetPlayerGameTypePacket, SetSpawnPositionPacket, SkinData,
     StartGamePacket, ActorEventPacket, InventoryContentPacket, InventorySlotPacket,
     InventoryTransactionPacket, ItemStack, RemoveObjectivePacket, PlayerActionPacket,
-    BlockPickRequestPacket, ActorPickRequestPacket,
+    BlockPickRequestPacket, ActorPickRequestPacket, EmotePacket,
     RespawnPacket, ACTION_RESPAWN,
     SetDifficultyPacket, SetDisplayObjectivePacket, SetHealthPacket,
     ModalFormRequestPacket, ModalFormResponsePacket,
@@ -502,6 +502,12 @@ pub struct PlayerSession {
     /// Sounds this player produced that its **viewers** must hear
     /// (`Entity::broadcastSound()`: fall/landing sounds, self excluded).
     pub pending_actor_sounds: Vec<ActorSound>,
+    /// Emotes this player played; the manager rebroadcasts each one to the
+    /// player's viewers (PM `Human::emote()` -> `onEmote`).
+    pub pending_emotes: Vec<String>,
+    /// `Player::$lastEmoteTick`: wall-clock equivalent of PM's five-tick
+    /// throttle (one tick is 50 ms).
+    last_emote_at: Option<std::time::Instant>,
     /// Actor events this player must broadcast to its viewers (self
     /// excluded), e.g. the death animation. Keeping them here avoids a
     /// manager reference inside the session tick.
@@ -675,6 +681,8 @@ impl PlayerSession {
             // damage on the first packet.
             on_ground: true,
             pending_actor_sounds: Vec::new(),
+            pending_emotes: Vec::new(),
+            last_emote_at: None,
             pending_viewer_events: Vec::new(),
             pending_actions: Vec::new(),
             last_block_attacked: None,
@@ -1566,6 +1574,19 @@ impl PlayerSession {
                 let mut reader = Reader::new(payload);
                 let packet = RequestAbilityPacket::decode(&mut reader)?;
                 self.handle_request_ability(packet)
+            }
+            0x8A => {
+                let mut reader = Reader::new(payload);
+                match EmotePacket::decode_payload(&mut reader) {
+                    Ok(packet) => Ok(self.handle_emote(packet)),
+                    Err(error) => {
+                        warn!(
+                            "Failed to decode EmotePacket from session {}: {}",
+                            self.session_id, error
+                        );
+                        Ok(Vec::new())
+                    }
+                }
             }
             0x9C => {
                 let mut reader = Reader::new(payload);
@@ -5589,6 +5610,29 @@ fn block_state_for_item(name: &str) -> Option<u32> {
             }
             _ => {}
         }
+    }
+
+    /// Handles `EmotePacket` (0x8A): PM `Player::emote()`.
+    ///
+    /// Only the emote id is trusted; the actor id, length, Xbox/platform ids
+    /// and flags are replaced when the manager rebroadcasts it. PM throttles
+    /// emotes to one every five ticks (250 ms).
+    pub fn handle_emote(&mut self, packet: EmotePacket) -> Vec<OutgoingPacket> {
+        // Emote ids are short namespaced strings (UUIDs for built-in emotes).
+        // Refusing oversized ones keeps a malicious client from queuing huge
+        // broadcasts for every viewer.
+        if packet.emote_id.is_empty() || packet.emote_id.len() > 256 {
+            return Vec::new();
+        }
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_emote_at {
+            if now.duration_since(last) < std::time::Duration::from_millis(250) {
+                return Vec::new();
+            }
+        }
+        self.last_emote_at = Some(now);
+        self.pending_emotes.push(packet.emote_id);
+        Vec::new()
     }
 
     /// Handles `BlockPickRequestPacket` (0x22): PM `Player::pickBlock()`.
@@ -12575,6 +12619,7 @@ impl SessionManager {
             let _scope = crate::profiler::scope("tick.block_damage");
             self.apply_falling_block_damage(&landed);
             self.flush_actor_sounds();
+        self.flush_emotes();
         }
         // `World::actuallyDoTick()` -> `LevelChunk::randomTick()`: grass
         // spread and decay, leaf decay, crop growth, saplings, sugar cane,
@@ -14558,6 +14603,45 @@ impl SessionManager {
             }
         }
     }
+
+    /// `Human::emote()`: rebroadcasts each queued emote to the player's
+    /// viewers with values chosen by the server. The sender is excluded (its
+    /// own client plays the emote locally).
+    fn flush_emotes(&self) {
+        let mut map = self.sessions.write();
+        let queued: Vec<(u64, u64, Vec<String>, HashSet<u64>)> = map
+            .values_mut()
+            .filter_map(|session| {
+                if session.pending_emotes.is_empty() {
+                    return None;
+                }
+                Some((
+                    session.session_id,
+                    session.entity_runtime_id,
+                    std::mem::take(&mut session.pending_emotes),
+                    session.viewers.clone(),
+                ))
+            })
+            .collect();
+
+        for (source_id, actor_runtime_id, emotes, viewers) in queued {
+            for emote_id in emotes {
+                let wire = emote_wire(actor_runtime_id, &emote_id);
+                for viewer_id in &viewers {
+                    if *viewer_id == source_id {
+                        continue;
+                    }
+                    if let Some(viewer) = map.get_mut(viewer_id) {
+                        if viewer.joined {
+                            viewer
+                                .pending_outgoing
+                                .push(OutgoingPacket::RawWire(wire.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `date("D_M_j-H.i.s-T_Y")` equivalent for `/dumpmemory` default path.
@@ -14767,6 +14851,24 @@ fn actor_event_wire(runtime_id: u64, event_id: u8) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.write_var_u32(ActorEventPacket::PACKET_ID);
     ActorEventPacket::new(runtime_id, event_id, 0).encode_payload(&mut writer);
+    writer.into_bytes().to_vec()
+}
+
+/// EmotePacket (0x8A) wire bytes, with the server-selected values PM uses in
+/// `StandardEntityEventBroadcaster::onEmote()`.
+fn emote_wire(actor_runtime_id: u64, emote_id: &str) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_var_u32(EmotePacket::PACKET_ID);
+    EmotePacket::new(
+        actor_runtime_id,
+        emote_id,
+        0,
+        "",
+        "",
+        bedrock_protocol::packets::emote::FLAG_SERVER
+            | bedrock_protocol::packets::emote::FLAG_MUTE_ANNOUNCEMENT,
+    )
+    .encode_payload(&mut writer);
     writer.into_bytes().to_vec()
 }
 
@@ -18216,6 +18318,114 @@ mod pick_request_tests {
 
         assert!(out.is_empty());
         assert!(manager.sessions.read()[&1].inventory.is_empty());
+    }
+}
+
+/// Emotes are relayed to the sender's viewers with server-selected fields
+/// (PM `StandardEntityEventBroadcaster::onEmote()`).
+#[cfg(test)]
+mod emote_tests {
+    use super::*;
+    use bedrock_protocol::{FLAG_MUTE_ANNOUNCEMENT, FLAG_SERVER};
+
+    fn joined_session(manager: &SessionManager, id: u64) -> PlayerSession {
+        let addr: std::net::SocketAddr = "127.0.0.1:19132".parse().unwrap();
+        let mut session = PlayerSession::new(id, addr);
+        session.state = SessionState::InGame;
+        session.joined = true;
+        session.spawned = true;
+        session.position = Vector3f::new(0.5, 4.0, 0.5);
+        session.world = Arc::clone(manager.world());
+        session
+    }
+
+    fn emote_payload(packet: &EmotePacket) -> Vec<u8> {
+        let mut writer = Writer::new();
+        packet.encode_payload(&mut writer);
+        writer.into_bytes().to_vec()
+    }
+
+    #[test]
+    fn an_emote_is_rebroadcast_to_viewers_with_server_values() {
+        let manager = SessionManager::new();
+        let mut source = joined_session(&manager, 1);
+        source.viewers.insert(2);
+        manager.add_session(source);
+        manager.add_session(joined_session(&manager, 2));
+
+        // The client controls every field; the server must only keep the id
+        // and rebuild actor, duration, ids and flags itself.
+        let sent = EmotePacket::new(999, "emote:wave", 77, "xuid", "platform", 0xFF);
+        manager
+            .handle_session_packet(1, EmotePacket::PACKET_ID, &emote_payload(&sent))
+            .expect("emote");
+        manager.flush_emotes();
+
+        let map = manager.sessions.read();
+        assert!(
+            map[&1]
+                .pending_outgoing
+                .iter()
+                .all(|packet| !matches!(packet, OutgoingPacket::RawWire(bytes)
+                    if bytes.first() == Some(&0x8A))),
+            "the sender plays its own emote locally"
+        );
+
+        let wire = map[&2]
+            .pending_outgoing
+            .iter()
+            .find_map(|packet| match packet {
+                OutgoingPacket::RawWire(bytes) if bytes.first() == Some(&0x8A) => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("the viewer receives the emote");
+        let mut reader = Reader::new(&wire);
+        assert_eq!(reader.read_var_u32().expect("id"), EmotePacket::PACKET_ID);
+        let received = EmotePacket::decode_payload(&mut reader).expect("decode");
+        assert_eq!(received.actor_runtime_id, 1);
+        assert_eq!(received.emote_id, "emote:wave");
+        assert_eq!(received.emote_length_ticks, 0);
+        assert_eq!(received.xbox_user_id, "");
+        assert_eq!(received.platform_chat_id, "");
+        assert_eq!(received.flags, FLAG_SERVER | FLAG_MUTE_ANNOUNCEMENT);
+    }
+
+    #[test]
+    fn a_second_emote_within_five_ticks_is_dropped() {
+        let manager = SessionManager::new();
+        let mut source = joined_session(&manager, 1);
+        source.viewers.insert(2);
+        manager.add_session(source);
+        manager.add_session(joined_session(&manager, 2));
+
+        let sent = EmotePacket::new(1, "emote:wave", 0, "", "", 0);
+        for _ in 0..2 {
+            manager
+                .handle_session_packet(1, EmotePacket::PACKET_ID, &emote_payload(&sent))
+                .expect("emote");
+            manager.flush_emotes();
+        }
+
+        let map = manager.sessions.read();
+        let emotes = map[&2]
+            .pending_outgoing
+            .iter()
+            .filter(|packet| matches!(packet, OutgoingPacket::RawWire(bytes)
+                if bytes.first() == Some(&0x8A)))
+            .count();
+        assert_eq!(emotes, 1);
+    }
+
+    #[test]
+    fn an_oversized_emote_is_dropped() {
+        let manager = SessionManager::new();
+        manager.add_session(joined_session(&manager, 1));
+        let packet = EmotePacket::new(1, "x".repeat(257), 0, "", "", 0);
+        manager
+            .handle_session_packet(1, EmotePacket::PACKET_ID, &emote_payload(&packet))
+            .expect("emote");
+        manager.flush_emotes();
+        assert!(manager.sessions.read()[&1].pending_outgoing.is_empty());
     }
 }
 
